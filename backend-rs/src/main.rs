@@ -3,8 +3,13 @@
 //! One task reads stdin, one task owns stdout. Resolve jobs run in the
 //! background so `cancel` and `shutdown` can still be handled.
 
+#[allow(dead_code)] // wired into download in 1.7
+mod matcher;
 mod metadata;
 mod protocol;
+#[allow(dead_code)] // wired into download in 1.7
+mod source;
+mod tools;
 
 use std::collections::HashSet;
 use std::sync::Arc;

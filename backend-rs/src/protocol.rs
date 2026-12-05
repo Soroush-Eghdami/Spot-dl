@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::tools;
+
 /// One line from Electron. `cmd` decides which variant we get.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "lowercase")]
@@ -147,32 +149,18 @@ pub enum Event {
 }
 
 pub fn engine_info() -> EngineInfo {
-    let ytdlp = first_line("yt-dlp", "--version");
-    let ffmpeg_version = first_line("ffmpeg", "-version");
+    let ffmpeg_path = tools::locate_ffmpeg();
+    let ffmpeg_version = tools::ffmpeg_version();
     EngineInfo {
         engine: "rust".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        ytdlp,
+        ytdlp: tools::ytdlp_version(),
         ffmpeg: FfmpegInfo {
             available: ffmpeg_version.is_some(),
-            path: None,
+            path: ffmpeg_path.map(|path| path.display().to_string()),
             version: ffmpeg_version,
         },
     }
-}
-
-/// First line of a tool's version output, if the tool exists.
-fn first_line(program: &str, arg: &str) -> Option<String> {
-    let output = std::process::Command::new(program).arg(arg).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
 }
 
 pub fn error_event(id: Option<String>, message: impl Into<String>) -> Event {

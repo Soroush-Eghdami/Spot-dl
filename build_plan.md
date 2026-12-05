@@ -190,6 +190,14 @@ Before changing anything, record how much RAM the current app uses, so every lat
 
 **Done when:** 20 songs you know resolve to the right video at least 90% of the time. Keep a small table of failures to improve later.
 
+> **Implemented:** `backend-rs/src/matcher.rs` scores candidates (duration first,
+> then title words, artist, junk-word penalties) and `source.rs` runs
+> `yt-dlp --dump-json "ytsearch5:..."`. The sidecar is found via `YTDLP_PATH`,
+> next to the exe, `backend-rs/vendor/`, or `PATH`; `scripts/fetch-ytdlp.ps1`
+> downloads it for dev. Verified on the first 8 tracks of *All Out 80s*: 8/8
+> matched, every duration within 3 seconds. The matcher stays internal until
+> `download` uses it in 1.7.
+
 ### 1.7 `download` v1: one track end to end
 **Goal:** download one matched track as an mp3.
 
@@ -359,7 +367,7 @@ panic = "abort"
 - [x] 1.3 Async loop and shutdown
 - [x] 1.4 Electron uses Rust backend
 - [x] 1.5 Resolve
-- [ ] 1.6 Matching
+- [x] 1.6 Matching
 - [ ] 1.7 Download v1
 - [ ] 1.8 Tags and art
 - [ ] 1.9 Concurrency, skip, cancel

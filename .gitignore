@@ -1,6 +1,9 @@
 # Rust
 backend-rs/target/
 
+# Sidecar binaries fetched for dev (see scripts/fetch-ytdlp.ps1)
+backend-rs/vendor/
+
 # Knowledge graph output
 graphify-out/
 Electron/graphify-out/
