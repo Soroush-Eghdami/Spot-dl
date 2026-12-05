@@ -1,12 +1,15 @@
 //! Rust port of the SpotifyDL backend.
 //!
-//! Phase 1.2: the protocol is typed. Commands are an enum, so the compiler
-//! makes sure every command is handled. Bad input becomes an error event.
-
-use std::io::{self, BufRead, Write};
+//! Phase 1.3: async loop. One task reads stdin, one task owns stdout.
+//! Events travel through a bounded channel so lines can never interleave.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+/// Events are small; 256 queued is plenty even while downloading.
+const CHANNEL_SIZE: usize = 256;
 
 /// One line from Electron. `cmd` decides which variant we get.
 #[derive(Debug, Deserialize)]
@@ -81,14 +84,6 @@ fn engine_info() -> EngineInfo {
     }
 }
 
-fn emit(out: &mut impl Write, event: &Event) {
-    if let Ok(line) = serde_json::to_string(event) {
-        // stdout is protocol-only: one object per line, then flush.
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
-    }
-}
-
 fn error_event(id: Option<String>, message: impl Into<String>) -> Event {
     Event::Error {
         id,
@@ -97,15 +92,81 @@ fn error_event(id: Option<String>, message: impl Into<String>) -> Event {
     }
 }
 
-fn main() {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
+async fn send(tx: &mpsc::Sender<Event>, event: Event) {
+    // A closed channel means the writer is gone; nothing useful to do.
+    let _ = tx.send(event).await;
+}
 
-    emit(&mut stdout, &Event::Booting);
-    emit(&mut stdout, &Event::Ready(engine_info()));
+async fn dispatch(tx: &mpsc::Sender<Event>, command: Command) -> bool {
+    match command {
+        Command::Ping { id } => {
+            let data = serde_json::to_value(engine_info()).unwrap_or(Value::Null);
+            send(tx, Event::Result { id, data }).await;
+        }
+        Command::Resolve { id, .. } => {
+            send(tx, error_event(Some(id), "Resolve is not ready yet.")).await;
+        }
+        Command::Download { id, .. } => {
+            send(tx, error_event(Some(id), "Download is not ready yet.")).await;
+        }
+        Command::Cancel { id } => {
+            send(
+                tx,
+                Event::Result {
+                    id,
+                    data: json!({ "ok": true }),
+                },
+            )
+            .await;
+        }
+        Command::Shutdown { id } => {
+            send(
+                tx,
+                Event::Result {
+                    id,
+                    data: json!({ "bye": true }),
+                },
+            )
+            .await;
+            return true;
+        }
+    }
+    false
+}
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+#[tokio::main]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel::<Event>(CHANNEL_SIZE);
+
+    // Only this task writes to stdout. Everything else sends events here.
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(event) = rx.recv().await {
+            let Ok(line) = serde_json::to_string(&event) else {
+                continue;
+            };
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    send(&tx, Event::Booting).await;
+    send(&tx, Event::Ready(engine_info())).await;
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break, // stdin closed: Electron is gone
+            Err(_) => break,
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -124,49 +185,19 @@ fn main() {
                     Some(cmd) => format!("Unknown command: {cmd}"),
                     None => err.to_string(),
                 };
-                emit(&mut stdout, &error_event(id, message));
+                send(&tx, error_event(id, message)).await;
                 continue;
             }
         };
 
-        match command {
-            Command::Ping { id } => {
-                let data = serde_json::to_value(engine_info()).unwrap_or(Value::Null);
-                emit(&mut stdout, &Event::Result { id, data });
-            }
-            Command::Resolve { id, .. } => {
-                emit(
-                    &mut stdout,
-                    &error_event(Some(id), "Resolve is not ready yet."),
-                );
-            }
-            Command::Download { id, .. } => {
-                emit(
-                    &mut stdout,
-                    &error_event(Some(id), "Download is not ready yet."),
-                );
-            }
-            Command::Cancel { id } => {
-                emit(
-                    &mut stdout,
-                    &Event::Result {
-                        id,
-                        data: json!({ "ok": true }),
-                    },
-                );
-            }
-            Command::Shutdown { id } => {
-                emit(
-                    &mut stdout,
-                    &Event::Result {
-                        id,
-                        data: json!({ "bye": true }),
-                    },
-                );
-                break;
-            }
+        if dispatch(&tx, command).await {
+            break;
         }
     }
+
+    // Dropping the last sender lets the writer finish and flush.
+    drop(tx);
+    let _ = writer.await;
 }
 
 #[cfg(test)]
