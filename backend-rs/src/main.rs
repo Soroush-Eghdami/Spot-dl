@@ -3,23 +3,23 @@
 //! One task reads stdin, one task owns stdout. Resolve jobs run in the
 //! background so `cancel` and `shutdown` can still be handled.
 
-#[allow(dead_code)] // wired into download in 1.7
+mod download;
 mod matcher;
 mod metadata;
 mod protocol;
-#[allow(dead_code)] // wired into download in 1.7
 mod source;
 mod tools;
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use download::SongCache;
 use metadata::{EmbedProvider, MetadataProvider, parse_link};
 use protocol::{Collection, Command, Event, bye_event, engine_info, error_event, ok_event};
 
@@ -43,12 +43,12 @@ impl Drop for Busy {
     }
 }
 
-async fn send(tx: &mpsc::Sender<Event>, event: Event) {
+pub(crate) async fn send(tx: &mpsc::Sender<Event>, event: Event) {
     // A closed channel means the writer is gone; nothing useful to do.
     let _ = tx.send(event).await;
 }
 
-async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>) {
+async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>, cache: SongCache) {
     let mut links = Vec::new();
     let mut seen = HashSet::new();
     for raw in &raw_urls {
@@ -120,6 +120,9 @@ async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>)
                 for song in resolved.songs {
                     // The same song can appear in more than one link.
                     if seen_songs.insert(song.url.clone()) {
+                        if let Ok(mut cache) = cache.lock() {
+                            cache.insert(song.url.clone(), song.clone());
+                        }
                         songs.push(song);
                     }
                 }
@@ -161,6 +164,8 @@ async fn dispatch(
     tx: &mpsc::Sender<Event>,
     jobs: &mut JoinSet<()>,
     busy: &Arc<AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    cache: &SongCache,
     command: Command,
 ) -> bool {
     match command {
@@ -171,6 +176,7 @@ async fn dispatch(
         Command::Resolve { id, urls } => {
             let tx = tx.clone();
             let busy = Arc::clone(busy);
+            let cache = Arc::clone(cache);
             jobs.spawn(async move {
                 let Some(_busy) = Busy::acquire(busy) else {
                     send(
@@ -183,13 +189,31 @@ async fn dispatch(
                     .await;
                     return;
                 };
-                resolve_job(tx, id, urls).await;
+                resolve_job(tx, id, urls, cache).await;
             });
         }
-        Command::Download { id, .. } => {
-            send(tx, error_event(Some(id), "Download is not ready yet.")).await;
+        Command::Download { id, urls, options } => {
+            let tx = tx.clone();
+            let busy = Arc::clone(busy);
+            let cancel = Arc::clone(cancel);
+            let cache = Arc::clone(cache);
+            jobs.spawn(async move {
+                let Some(_busy) = Busy::acquire(busy) else {
+                    send(
+                        &tx,
+                        error_event(
+                            Some(id),
+                            "Another job is still running. Wait for it to finish.",
+                        ),
+                    )
+                    .await;
+                    return;
+                };
+                download::run(tx, id, urls, options, cache, cancel).await;
+            });
         }
         Command::Cancel { id } => {
+            cancel.store(true, Ordering::SeqCst);
             send(tx, ok_event(id)).await;
         }
         Command::Shutdown { id } => {
@@ -228,6 +252,8 @@ async fn main() {
 
     let mut jobs: JoinSet<()> = JoinSet::new();
     let busy = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cache: SongCache = Arc::new(Mutex::new(HashMap::new()));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     loop {
@@ -262,7 +288,7 @@ async fn main() {
             }
         };
 
-        if dispatch(&tx, &mut jobs, &busy, command).await {
+        if dispatch(&tx, &mut jobs, &busy, &cancel, &cache, command).await {
             break;
         }
     }

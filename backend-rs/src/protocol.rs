@@ -21,8 +21,9 @@ pub enum Command {
     Download {
         id: String,
         #[serde(default)]
-        #[allow(dead_code)] // used once download lands
         urls: Vec<String>,
+        #[serde(default)]
+        options: DownloadOptions,
     },
     Cancel {
         id: String,
@@ -30,6 +31,40 @@ pub enum Command {
     Shutdown {
         id: String,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DownloadOptions {
+    pub output_dir: String,
+    pub format: String,
+    pub bitrate: String,
+    #[allow(dead_code)] // the audio source arrives with 1.10
+    pub audio_provider: String,
+    pub overwrite: String,
+    #[allow(dead_code)] // concurrency arrives with 1.9
+    pub threads: usize,
+    #[allow(dead_code)] // lyrics arrive later
+    pub generate_lrc: bool,
+    #[allow(dead_code)] // tagging and art arrive with 1.8
+    pub skip_album_art: bool,
+    pub output: String,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            output_dir: String::new(),
+            format: "mp3".to_owned(),
+            bitrate: "320k".to_owned(),
+            audio_provider: "youtube-music".to_owned(),
+            overwrite: "skip".to_owned(),
+            threads: 4,
+            generate_lrc: false,
+            skip_album_art: false,
+            output: "{artists} - {title}.{output-ext}".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +150,22 @@ pub struct EngineInfo {
     pub ffmpeg: FfmpegInfo,
 }
 
+/// Per-track state in a download job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)] // the full state set comes from protocol.md
+pub enum TrackState {
+    Queued,
+    Searching,
+    Metadata,
+    Downloading,
+    Converting,
+    Done,
+    Skipped,
+    Error,
+    Cancelled,
+}
+
 /// One line to Electron. `event` decides the shape.
 #[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -145,6 +196,33 @@ pub enum Event {
         id: String,
         songs: Vec<SongMeta>,
         collections: Vec<Collection>,
+    },
+    DownloadStart {
+        id: String,
+        total: usize,
+        #[serde(rename = "outputDir")]
+        output_dir: String,
+    },
+    Track {
+        id: String,
+        url: String,
+        state: TrackState,
+        progress: u8,
+        message: String,
+        speed: Option<f64>,
+        eta: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Complete {
+        id: String,
+        total: usize,
+        ok: usize,
+        failed: usize,
+        skipped: usize,
+        cancelled: bool,
     },
 }
 

@@ -210,6 +210,15 @@ Before changing anything, record how much RAM the current app uses, so every lat
 
 **Done when:** a single track downloads from the UI, with a live progress bar.
 
+> **Implemented:** `download` gathers each requested song from the job cache
+> (re-reading the embed page if a URL is missing), matches it, then runs
+> `yt-dlp -x` with a progress template. Progress is throttled to 120 ms, and
+> `ffmpeg` comes from `FFMPEG_PATH`, next to the exe, or `PATH`. The `output`
+> template is rendered with each value sanitized *before* substitution, so a
+> slash in a title cannot create folders. Verified end to end with one track and
+> a 3-track slice of *All Out 80s*: 3/3 downloaded as valid 128 kbps mp3s.
+> `skip` and `force` already work; concurrency and full cancel come in 1.9.
+
 ### 1.8 Tags and album art
 **Goal:** the mp3 has correct title/artist/album/cover.
 
@@ -368,7 +377,7 @@ panic = "abort"
 - [x] 1.4 Electron uses Rust backend
 - [x] 1.5 Resolve
 - [x] 1.6 Matching
-- [ ] 1.7 Download v1
+- [x] 1.7 Download v1
 - [ ] 1.8 Tags and art
 - [ ] 1.9 Concurrency, skip, cancel
 - [ ] 1.10 Settings mapping

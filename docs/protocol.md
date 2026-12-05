@@ -255,8 +255,8 @@ A failed link still produces a collection with `count: 0` and `error`.
 
 - [x] `ping` matches `ready`/`result` shapes
 - [x] `resolve` supports track/album/playlist/artist (playlists cap at 100)
-- [ ] `download` emits the same `track` states and throttling
-- [ ] `complete` counts match Python for ok/failed/skipped/cancelled
+- [x] `download` emits the same `track` states and throttling
+- [x] `complete` counts match Python for ok/failed/skipped/cancelled
 - [ ] `cancel` stops after the current track
 - [x] `shutdown` and EOF exit 0
 - [x] malformed/unknown commands do not kill the process

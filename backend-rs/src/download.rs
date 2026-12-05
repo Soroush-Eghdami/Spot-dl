@@ -1,0 +1,818 @@
+//! Download v1: match a track on YouTube, run `yt-dlp`, move the file home.
+//!
+//! One track at a time for now. Concurrency, skip rules and hard cancellation
+//! arrive in 1.9.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::matcher::best_match;
+use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
+use crate::protocol::{DownloadOptions, Event, SongMeta, TrackState, error_event};
+use crate::source::YtDlp;
+use crate::tools;
+
+/// Songs resolved earlier, keyed by their canonical Spotify URL.
+pub type SongCache = Arc<Mutex<HashMap<String, SongMeta>>>;
+
+/// The prefix is consumed by yt-dlp; "DL " marks a download progress line.
+const PROGRESS_TEMPLATE: &str = "download:DL %(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s";
+
+const EMIT_EVERY: Duration = Duration::from_millis(120);
+const MAX_SEGMENT: usize = 150;
+
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "flac", "ogg", "opus", "wav"];
+
+pub async fn run(
+    tx: mpsc::Sender<Event>,
+    id: String,
+    raw_urls: Vec<String>,
+    options: DownloadOptions,
+    cache: SongCache,
+    cancel: Arc<AtomicBool>,
+) {
+    cancel.store(false, Ordering::SeqCst);
+
+    let mut requested = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_urls {
+        let url = raw.trim().to_owned();
+        if !url.is_empty() && seen.insert(url.clone()) {
+            requested.push(url);
+        }
+    }
+
+    if requested.is_empty() {
+        crate::send(
+            &tx,
+            error_event(Some(id), "No tracks to download. Resolve your links again."),
+        )
+        .await;
+        return;
+    }
+
+    let songs = match gather_songs(&requested, &cache).await {
+        Ok(songs) => songs,
+        Err(message) => {
+            crate::send(&tx, error_event(Some(id), message)).await;
+            return;
+        }
+    };
+
+    if songs.is_empty() {
+        crate::send(
+            &tx,
+            error_event(Some(id), "No tracks to download. Resolve your links again."),
+        )
+        .await;
+        return;
+    }
+
+    let output_dir = output_dir(&options);
+    if let Err(error) = std::fs::create_dir_all(&output_dir) {
+        crate::send(
+            &tx,
+            error_event(Some(id), format!("Cannot create output folder: {error}")),
+        )
+        .await;
+        return;
+    }
+
+    let Some(ffmpeg) = tools::locate_ffmpeg() else {
+        crate::send(
+            &tx,
+            error_event(Some(id), "ffmpeg was not found. Install it and try again."),
+        )
+        .await;
+        return;
+    };
+
+    let ytdlp = match YtDlp::locate() {
+        Ok(ytdlp) => ytdlp,
+        Err(message) => {
+            crate::send(&tx, error_event(Some(id), message)).await;
+            return;
+        }
+    };
+
+    let format = audio_format(&options);
+    let job_temp = std::env::temp_dir()
+        .join("spotify-dl")
+        .join(sanitize_segment(&id));
+    if let Err(error) = std::fs::create_dir_all(&job_temp) {
+        crate::send(
+            &tx,
+            error_event(Some(id), format!("Cannot create a temp folder: {error}")),
+        )
+        .await;
+        return;
+    }
+
+    crate::send(
+        &tx,
+        Event::DownloadStart {
+            id: id.clone(),
+            total: songs.len(),
+            output_dir: output_dir.display().to_string(),
+        },
+    )
+    .await;
+
+    let mut ok = 0;
+    let mut failed = 0;
+    let mut skipped = 0;
+    let mut cancelled = false;
+
+    for (index, song) in songs.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+
+        let target = output_path(&output_dir, &options.output, song, format);
+        queued(&tx, &id, &song.url, index + 1, songs.len()).await;
+
+        if options.overwrite == "skip" && target.is_file() {
+            crate::send(
+                &tx,
+                Event::Track {
+                    id: id.clone(),
+                    url: song.url.clone(),
+                    state: TrackState::Skipped,
+                    progress: 100,
+                    message: "Already in your library".to_owned(),
+                    speed: None,
+                    eta: None,
+                    error: None,
+                    path: Some(target.display().to_string()),
+                },
+            )
+            .await;
+            skipped += 1;
+            continue;
+        }
+
+        searching(&tx, &id, &song.url).await;
+
+        let query = format!("{} {}", song.artist, song.title);
+        let candidates = match ytdlp.search(&query, 5).await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                failed += 1;
+                track_error(&tx, &id, &song.url, "Search failed", error).await;
+                continue;
+            }
+        };
+
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+
+        let Some(found) = best_match(song, &candidates) else {
+            failed += 1;
+            track_error(
+                &tx,
+                &id,
+                &song.url,
+                "No match",
+                "No good YouTube match was found for this track.".to_owned(),
+            )
+            .await;
+            continue;
+        };
+
+        match download_one(
+            &tx,
+            &id,
+            song,
+            &ytdlp,
+            &ffmpeg,
+            &found.candidate.url(),
+            &job_temp,
+            format,
+            &options,
+            &cancel,
+        )
+        .await
+        {
+            Ok(temp_file) => match move_file(&temp_file, &target) {
+                Ok(()) => {
+                    crate::send(
+                        &tx,
+                        Event::Track {
+                            id: id.clone(),
+                            url: song.url.clone(),
+                            state: TrackState::Done,
+                            progress: 100,
+                            message: "Downloaded".to_owned(),
+                            speed: None,
+                            eta: None,
+                            error: None,
+                            path: Some(target.display().to_string()),
+                        },
+                    )
+                    .await;
+                    ok += 1;
+                }
+                Err(error) => {
+                    failed += 1;
+                    track_error(&tx, &id, &song.url, "Could not save the file", error).await;
+                }
+            },
+            Err(TrackError::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(TrackError::Failed(message)) => {
+                failed += 1;
+                track_error(&tx, &id, &song.url, "Download failed", message).await;
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&job_temp);
+
+    crate::send(
+        &tx,
+        Event::Complete {
+            id,
+            total: songs.len(),
+            ok,
+            failed,
+            skipped,
+            cancelled,
+        },
+    )
+    .await;
+}
+
+/// Read songs from the cache, resolving anything the user has not loaded yet.
+async fn gather_songs(requested: &[String], cache: &SongCache) -> Result<Vec<SongMeta>, String> {
+    let mut songs = Vec::new();
+    let mut provider: Option<EmbedProvider> = None;
+
+    for url in requested {
+        let cached = cache.lock().ok().and_then(|songs| songs.get(url).cloned());
+        if let Some(song) = cached {
+            songs.push(song);
+            continue;
+        }
+
+        let Some(link) = parse_link(url) else {
+            continue;
+        };
+
+        if provider.is_none() {
+            provider = Some(EmbedProvider::new()?);
+        }
+        let Some(provider) = provider.as_ref() else {
+            continue;
+        };
+        if let Ok(resolved) = provider.resolve(&link).await
+            && let Some(song) = resolved.songs.into_iter().next()
+        {
+            if let Ok(mut cached) = cache.lock() {
+                cached.insert(song.url.clone(), song.clone());
+            }
+            songs.push(song);
+        }
+    }
+
+    Ok(songs)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_one(
+    tx: &mpsc::Sender<Event>,
+    id: &str,
+    song: &SongMeta,
+    ytdlp: &YtDlp,
+    ffmpeg: &Path,
+    video_url: &str,
+    temp_dir: &Path,
+    format: &str,
+    options: &DownloadOptions,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, TrackError> {
+    let video_id = video_id(video_url).unwrap_or_else(|| "track".to_owned());
+    let output_template = temp_dir.join(format!("{video_id}.%(ext)s"));
+
+    let mut command = Command::new(ytdlp.path());
+    command
+        .arg("--no-playlist")
+        .arg("--newline")
+        .arg("--no-warnings")
+        .arg("-x")
+        .arg("--audio-format")
+        .arg(format)
+        .arg("--ffmpeg-location")
+        .arg(ffmpeg);
+    if let Some(quality) = audio_quality(options) {
+        command.arg("--audio-quality").arg(quality);
+    }
+    command
+        .arg("--progress-template")
+        .arg(PROGRESS_TEMPLATE)
+        .arg("-o")
+        .arg(&output_template)
+        .arg(video_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| TrackError::Failed(format!("Could not start yt-dlp: {error}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| TrackError::Failed("Could not read yt-dlp output.".to_owned()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| TrackError::Failed("Could not read yt-dlp errors.".to_owned()))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = stderr;
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text).await;
+        text
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut last_emit: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let line = line.map_err(|error| {
+                    TrackError::Failed(format!("Could not read yt-dlp output: {error}"))
+                })?;
+                let Some(line) = line else { break };
+
+                if let Some(progress) = parse_progress(&line) {
+                    let due = last_emit
+                        .is_none_or(|last| last.elapsed() >= EMIT_EVERY)
+                        || progress.percent >= 100;
+                    if due {
+                        last_emit = Some(Instant::now());
+                        let (state, message) = if progress.percent >= 100 {
+                            (TrackState::Converting, "Converting")
+                        } else {
+                            (TrackState::Downloading, "Downloading")
+                        };
+                        track_progress(
+                            tx,
+                            id,
+                            &song.url,
+                            state,
+                            progress.percent,
+                            message,
+                            progress.speed,
+                            progress.eta,
+                        )
+                        .await;
+                    }
+                } else if line.contains("[ExtractAudio]") || line.contains("[Metadata]") {
+                    track_progress(
+                        tx,
+                        id,
+                        &song.url,
+                        TrackState::Converting,
+                        100,
+                        "Converting",
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(TrackError::Cancelled);
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| TrackError::Failed(format!("Could not finish yt-dlp: {error}")))?;
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        return Err(TrackError::Failed(friendly_error(&stderr)));
+    }
+
+    find_downloaded(temp_dir, &video_id, format).ok_or_else(|| {
+        TrackError::Failed("yt-dlp finished but the audio file was missing.".to_owned())
+    })
+}
+
+fn find_downloaded(temp_dir: &Path, video_id: &str, format: &str) -> Option<PathBuf> {
+    let expected = temp_dir.join(format!("{video_id}.{format}"));
+    if expected.is_file() {
+        return Some(expected);
+    }
+
+    std::fs::read_dir(temp_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(video_id) && !name.ends_with(".part"))
+        })
+}
+
+fn video_id(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(key, _)| key == "v")
+        .map(|(_, value)| value.into_owned())
+}
+
+struct Progress {
+    percent: u8,
+    speed: Option<f64>,
+    eta: Option<u64>,
+}
+
+fn parse_progress(line: &str) -> Option<Progress> {
+    let body = line.strip_prefix("DL ")?;
+    let mut parts = body.split('|');
+
+    let downloaded = parts.next()?.trim().parse::<f64>().ok();
+    let total = parts.next()?.trim().parse::<f64>().ok();
+    let speed = parts.next()?.trim().parse::<f64>().ok();
+    let eta = parts.next()?.trim().parse::<u64>().ok();
+    let percent_text = parts.next()?.trim().trim_end_matches('%');
+
+    let percent = match (downloaded, total) {
+        (Some(downloaded), Some(total)) if total > 0.0 => {
+            (downloaded / total * 100.0).round().clamp(0.0, 100.0) as u8
+        }
+        _ => percent_text.parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u8,
+    };
+
+    Some(Progress {
+        percent,
+        speed,
+        eta,
+    })
+}
+
+fn friendly_error(stderr: &str) -> String {
+    let last = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim_start_matches("ERROR: ")
+        .trim();
+
+    if last.is_empty() {
+        "Track could not be downloaded.".to_owned()
+    } else {
+        last.to_owned()
+    }
+}
+
+async fn queued(tx: &mpsc::Sender<Event>, id: &str, url: &str, index: usize, total: usize) {
+    crate::send(
+        tx,
+        Event::Track {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            state: TrackState::Queued,
+            progress: 0,
+            message: format!("Queued {index} of {total}"),
+            speed: None,
+            eta: None,
+            error: None,
+            path: None,
+        },
+    )
+    .await;
+}
+
+async fn searching(tx: &mpsc::Sender<Event>, id: &str, url: &str) {
+    track_progress(
+        tx,
+        id,
+        url,
+        TrackState::Searching,
+        0,
+        "Searching for song",
+        None,
+        None,
+    )
+    .await;
+}
+
+async fn track_error(tx: &mpsc::Sender<Event>, id: &str, url: &str, message: &str, error: String) {
+    crate::send(
+        tx,
+        Event::Track {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            state: TrackState::Error,
+            progress: 0,
+            message: message.to_owned(),
+            speed: None,
+            eta: None,
+            error: Some(error),
+            path: None,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn track_progress(
+    tx: &mpsc::Sender<Event>,
+    id: &str,
+    url: &str,
+    state: TrackState,
+    progress: u8,
+    message: &str,
+    speed: Option<f64>,
+    eta: Option<u64>,
+) {
+    crate::send(
+        tx,
+        Event::Track {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            state,
+            progress,
+            message: message.to_owned(),
+            speed,
+            eta,
+            error: None,
+            path: None,
+        },
+    )
+    .await;
+}
+
+fn output_dir(options: &DownloadOptions) -> PathBuf {
+    let configured = options.output_dir.trim();
+    if !configured.is_empty() {
+        return PathBuf::from(configured);
+    }
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    home.join("Downloads").join("SpotifyDL")
+}
+
+fn audio_format(options: &DownloadOptions) -> &str {
+    match options.format.as_str() {
+        "mp3" | "m4a" | "flac" | "ogg" | "opus" | "wav" => &options.format,
+        _ => "mp3",
+    }
+}
+
+fn audio_quality(options: &DownloadOptions) -> Option<String> {
+    if audio_format(options) != "mp3" {
+        return None;
+    }
+
+    let value = options.bitrate.trim().trim_end_matches(['k', 'K']);
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{value}K"))
+}
+
+fn output_path(output_dir: &Path, template: &str, song: &SongMeta, ext: &str) -> PathBuf {
+    let template = if template.trim().is_empty() {
+        "{artists} - {title}.{output-ext}"
+    } else {
+        template
+    };
+
+    let rendered = fill_template(template, song, ext);
+    let mut relative = PathBuf::new();
+    for segment in rendered.split(['/', '\\']) {
+        let segment = sanitize_segment(segment);
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        relative.push(segment);
+    }
+
+    if relative.as_os_str().is_empty() {
+        relative.push(sanitize_segment(&format!(
+            "{} - {}",
+            song.artist, song.title
+        )));
+    }
+
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("track")
+        .to_owned();
+    let lower = file_name.to_lowercase();
+    if !AUDIO_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(&format!(".{extension}")))
+    {
+        relative.set_file_name(format!("{file_name}.{ext}"));
+    }
+
+    output_dir.join(relative)
+}
+
+fn fill_template(template: &str, song: &SongMeta, ext: &str) -> String {
+    let artists = if song.artists.is_empty() {
+        song.artist.clone()
+    } else {
+        song.artists.join(", ")
+    };
+
+    let pairs = [
+        ("{artists}", sanitize_segment(&artists)),
+        ("{artist}", sanitize_segment(&song.artist)),
+        ("{title}", sanitize_segment(&song.title)),
+        ("{album}", sanitize_segment(&song.album)),
+        ("{year}", song.year.to_string()),
+        ("{track-number}", song.track_number.to_string()),
+        ("{output-ext}", ext.to_owned()),
+        ("{ext}", ext.to_owned()),
+    ];
+
+    let mut text = template.to_owned();
+    for (key, value) in pairs {
+        text = text.replace(key, &value);
+    }
+    text
+}
+
+fn sanitize_segment(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            )
+        {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(character);
+        }
+    }
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|character| character == ' ' || character == '.')
+        .to_owned();
+    let limited: String = trimmed.chars().take(MAX_SEGMENT).collect();
+
+    match limited.to_ascii_uppercase().as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => format!("_{limited}"),
+        _ => limited,
+    }
+}
+
+fn move_file(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create the output folder: {error}"))?;
+    }
+
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+
+    // Different drive: copy, then remove the temp file.
+    std::fs::copy(from, to).map_err(|error| format!("Could not save the file: {error}"))?;
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
+enum TrackError {
+    Cancelled,
+    Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::LinkKind;
+
+    fn song(title: &str, artist: &str) -> SongMeta {
+        SongMeta {
+            url: "https://open.spotify.com/track/test".to_owned(),
+            id: "test".to_owned(),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            artists: vec![artist.to_owned()],
+            album: "Album".to_owned(),
+            duration: 200,
+            cover: None,
+            year: 2024,
+            explicit: false,
+            track_number: 3,
+            list_name: None,
+            list_url: None,
+            list_position: None,
+            list_length: None,
+            kind: LinkKind::Track,
+        }
+    }
+
+    #[test]
+    fn renders_the_default_template() {
+        let path = output_path(
+            Path::new("C:\\Music"),
+            "{artists} - {title}.{output-ext}",
+            &song("A/B", "Artist"),
+            "mp3",
+        );
+        assert_eq!(path, Path::new("C:\\Music\\Artist - A B.mp3"));
+    }
+
+    #[test]
+    fn keeps_folders_but_blocks_traversal() {
+        let path = output_path(
+            Path::new("C:\\Music"),
+            "{album}/{title}",
+            &song("Song", "Artist"),
+            "mp3",
+        );
+        assert_eq!(path, Path::new("C:\\Music\\Album\\Song.mp3"));
+
+        let tricky = output_path(
+            Path::new("C:\\Music"),
+            "../{title}",
+            &song("Song", "Artist"),
+            "mp3",
+        );
+        assert_eq!(tricky, Path::new("C:\\Music\\Song.mp3"));
+    }
+
+    #[test]
+    fn appends_a_missing_extension() {
+        let path = output_path(
+            Path::new("C:\\Music"),
+            "{title}",
+            &song("Song", "Artist"),
+            "flac",
+        );
+        assert_eq!(path, Path::new("C:\\Music\\Song.flac"));
+    }
+
+    #[test]
+    fn parses_progress_lines() {
+        let progress = parse_progress("DL 1024|4096|512.5|3| 25.0%").expect("progress");
+        assert_eq!(progress.percent, 25);
+        assert_eq!(progress.speed, Some(512.5));
+        assert_eq!(progress.eta, Some(3));
+
+        let unknown = parse_progress("DL NA|NA|NA|NA| 42.0%").expect("progress");
+        assert_eq!(unknown.percent, 42);
+        assert_eq!(unknown.speed, None);
+        assert_eq!(unknown.eta, None);
+    }
+
+    #[test]
+    fn sanitizes_windows_names() {
+        assert_eq!(sanitize_segment("A:B*C?"), "A B C");
+        assert_eq!(sanitize_segment("  ..  "), "");
+        assert_eq!(sanitize_segment("CON"), "_CON");
+    }
+
+    #[test]
+    fn maps_the_bitrate() {
+        let mut options = DownloadOptions::default();
+        assert_eq!(audio_quality(&options), Some("320K".to_owned()));
+        options.bitrate = "128k".to_owned();
+        assert_eq!(audio_quality(&options), Some("128K".to_owned()));
+        options.format = "flac".to_owned();
+        assert_eq!(audio_quality(&options), None);
+    }
+}
