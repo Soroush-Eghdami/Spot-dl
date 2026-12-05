@@ -19,11 +19,31 @@ interface BackendCommand {
 
 const isWindows = process.platform === 'win32'
 
+// Phase 1.4: set BACKEND=rust to run the Rust engine instead of Python.
+function rustBackend(): BackendCommand | null {
+  if (process.env.BACKEND?.toLowerCase() !== 'rust') return null
+
+  const exeName = isWindows ? 'spotdl-backend.exe' : 'spotdl-backend'
+  const appPath = app.getAppPath()
+  const candidates = app.isPackaged
+    ? [path.join(process.resourcesPath, 'backend', exeName)]
+    : [
+        path.join(appPath, '..', 'backend-rs', 'target', 'debug', exeName),
+        path.join(appPath, '..', 'backend-rs', 'target', 'release', exeName)
+      ]
+
+  const found = candidates.find((candidate) => fs.existsSync(candidate))
+  return found ? { command: found, args: [] } : null
+}
+
 function backendCommand(): BackendCommand {
   const override = process.env.SPOTIFYDL_BACKEND
   if (override && fs.existsSync(override)) {
     return { command: override, args: [] }
   }
+
+  const rust = rustBackend()
+  if (rust) return rust
 
   const exeName = isWindows ? 'spotdl-backend.exe' : 'spotdl-backend'
   if (app.isPackaged) {
