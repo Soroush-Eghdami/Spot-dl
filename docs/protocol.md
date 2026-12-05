@@ -4,7 +4,16 @@ The Electron app starts the backend once and talks to it over **stdin/stdout**.
 One JSON object per line, UTF-8, no pretty printing. Library output must never
 reach stdout — stdout is protocol only.
 
-Reference implementation: `Electron/backend/spotdl_backend.py`.
+Reference implementations: `Electron/backend/spotdl_backend.py` (Python) and
+`backend-rs/` (Rust).
+
+The Rust engine reads public Spotify metadata from the **embed player page**.
+It needs no credentials and no login. Playlist embeds cap at 100 tracks (verified
+against `Rock Classics`, which has more); longer playlists are truncated for now.
+
+This is scraping, not the official API. It may break when Spotify changes the
+page, and it may conflict with Spotify's terms of service. Use it for personal
+use and keep that disclaimer in the README.
 
 ```
 Electron main ── JSON line ──▶ backend stdin
@@ -16,21 +25,22 @@ Electron main ◀─ JSON line ── backend stdout
 | `cmd` | Fields | Reply |
 |-------|--------|-------|
 | `ping` | `id` | `result` with engine info |
-| `resolve` | `id`, `urls: string[]`, `spotify` | `resolved` or `error` |
-| `download` | `id`, `urls: string[]`, `options`, `spotify` | `track` events, `complete` or `error` |
+| `resolve` | `id`, `urls: string[]`, `spotify` (ignored) | `resolved` or `error` |
+| `download` | `id`, `urls: string[]`, `options`, `spotify` (ignored) | `track` events, `complete` or `error` |
 | `cancel` | `id` | `result` `{ "ok": true }` |
 | `shutdown` | `id` | `result` `{ "bye": true }`, then exit 0 |
 
 Every command carries `id: string`. Replies echo the same `id`.
 
-### `spotify` object
+### `spotify` object (ignored)
+
+Electron still sends the credentials saved in settings so the wire format stays
+compatible with the Python engine. The Rust engine ignores this object and uses
+public metadata instead. Never log these values.
 
 ```json
 { "clientId": "", "clientSecret": "", "useOfficialApi": false }
 ```
-
-Credentials are optional. Empty strings + `useOfficialApi: false` means the
-backend falls back to its built-in free client. Never log these values.
 
 ### `options` object (`download` only)
 
@@ -74,21 +84,23 @@ Sent once after initialization, before reading commands.
 ```json
 {
   "event": "ready",
-  "spotdl": "4.6.0",
-  "ytdlp": "2026.10.26",
-  "python": "3.13.3",
-  "ffmpeg": { "available": true, "path": "C:\\...\\ffmpeg.exe", "version": "ffmpeg version 8.0.1..." }
+  "engine": "rust",
+  "version": "0.1.0",
+  "ytdlp": null,
+  "ffmpeg": { "available": true, "path": null, "version": "ffmpeg version 8.0.1..." }
 }
 ```
 
-`ytdlp` may be `null`. `ffmpeg.path`/`version` may be `null`.
+`ytdlp` may be `null`. `ffmpeg.path`/`version` may be `null`. The Python engine
+sends `spotdl` and `python` instead of `engine` and `version`; the UI accepts
+both shapes.
 
 ### `result`
 
 Generic successful reply for `ping` and `cancel`/`shutdown`.
 
 ```json
-{ "event": "result", "id": "1", "data": { "spotdl": "4.6.0", "ytdlp": "...", "python": "...", "ffmpeg": { ... } } }
+{ "event": "result", "id": "1", "data": { "engine": "rust", "version": "0.1.0", "ytdlp": null, "ffmpeg": { ... } } }
 ```
 
 ### `resolving`
@@ -241,10 +253,10 @@ A failed link still produces a collection with `count: 0` and `error`.
 
 ## Rust port checklist
 
-- [ ] `ping` matches `ready`/`result` shapes exactly
-- [ ] `resolve` supports track/album/playlist/artist, with pagination
+- [x] `ping` matches `ready`/`result` shapes
+- [x] `resolve` supports track/album/playlist/artist (playlists cap at 100)
 - [ ] `download` emits the same `track` states and throttling
 - [ ] `complete` counts match Python for ok/failed/skipped/cancelled
 - [ ] `cancel` stops after the current track
-- [ ] `shutdown` and EOF exit 0
-- [ ] malformed/unknown commands do not kill the process
+- [x] `shutdown` and EOF exit 0
+- [x] malformed/unknown commands do not kill the process

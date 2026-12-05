@@ -69,9 +69,11 @@ export interface SpotifyCredentials {
 }
 
 export interface EngineInfo {
-  spotdl: string
+  engine?: string
+  version?: string
+  spotdl?: string
   ytdlp: string | null
-  python: string
+  python?: string
   ffmpeg: {
     available: boolean
     path: string | null
@@ -113,6 +115,8 @@ export interface BackendEvent {
   outputDir?: string
   songs?: SongMeta[]
   collections?: Collection[]
+  engine?: string
+  version?: string
   spotdl?: string
   ytdlp?: string | null
   python?: string

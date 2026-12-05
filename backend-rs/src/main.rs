@@ -1,94 +1,40 @@
 //! Rust port of the SpotifyDL backend.
 //!
-//! Phase 1.3: async loop. One task reads stdin, one task owns stdout.
-//! Events travel through a bounded channel so lines can never interleave.
+//! One task reads stdin, one task owns stdout. Resolve jobs run in the
+//! background so `cancel` and `shutdown` can still be handled.
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+mod metadata;
+mod protocol;
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
-/// Events are small; 256 queued is plenty even while downloading.
+use metadata::{EmbedProvider, MetadataProvider, parse_link};
+use protocol::{Collection, Command, Event, bye_event, engine_info, error_event, ok_event};
+
+/// Events are small; 256 queued is plenty even while resolving.
 const CHANNEL_SIZE: usize = 256;
 
-/// One line from Electron. `cmd` decides which variant we get.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "lowercase")]
-enum Command {
-    Ping {
-        id: String,
-    },
-    Resolve {
-        id: String,
-        #[serde(default)]
-        #[allow(dead_code)] // used once resolve lands
-        urls: Vec<String>,
-    },
-    Download {
-        id: String,
-        #[serde(default)]
-        #[allow(dead_code)] // used once download lands
-        urls: Vec<String>,
-    },
-    Cancel {
-        id: String,
-    },
-    Shutdown {
-        id: String,
-    },
-}
+/// Only one resolve/download job at a time, same rule as the Python backend.
+struct Busy(Arc<AtomicBool>);
 
-#[derive(Debug, Serialize)]
-struct FfmpegInfo {
-    available: bool,
-    path: Option<String>,
-    version: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct EngineInfo {
-    spotdl: String,
-    ytdlp: Option<String>,
-    python: String,
-    ffmpeg: FfmpegInfo,
-}
-
-/// One line to Electron. `event` decides the shape.
-#[derive(Debug, Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-enum Event {
-    Booting,
-    Ready(EngineInfo),
-    Result {
-        id: String,
-        data: Value,
-    },
-    Error {
-        id: Option<String>,
-        message: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-}
-
-fn engine_info() -> EngineInfo {
-    EngineInfo {
-        spotdl: format!("rust-{}", env!("CARGO_PKG_VERSION")),
-        ytdlp: None,
-        python: "not used".to_owned(),
-        ffmpeg: FfmpegInfo {
-            available: false,
-            path: None,
-            version: None,
-        },
+impl Busy {
+    fn acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
     }
 }
 
-fn error_event(id: Option<String>, message: impl Into<String>) -> Event {
-    Event::Error {
-        id,
-        message: message.into(),
-        detail: None,
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -97,37 +43,152 @@ async fn send(tx: &mpsc::Sender<Event>, event: Event) {
     let _ = tx.send(event).await;
 }
 
-async fn dispatch(tx: &mpsc::Sender<Event>, command: Command) -> bool {
+async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>) {
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &raw_urls {
+        if let Some(link) = parse_link(raw)
+            && seen.insert(link.url())
+        {
+            links.push(link);
+        }
+    }
+
+    if links.is_empty() {
+        send(
+            &tx,
+            error_event(Some(id), "Paste at least one Spotify link first."),
+        )
+        .await;
+        return;
+    }
+
+    send(
+        &tx,
+        Event::Resolving {
+            id: id.clone(),
+            total: links.len(),
+        },
+    )
+    .await;
+
+    let provider = match EmbedProvider::new() {
+        Ok(provider) => provider,
+        Err(error) => {
+            send(&tx, error_event(Some(id), error)).await;
+            return;
+        }
+    };
+
+    let mut collections = Vec::new();
+    let mut songs = Vec::new();
+    let mut seen_songs = HashSet::new();
+
+    for (index, link) in links.iter().enumerate() {
+        send(
+            &tx,
+            Event::Progress {
+                id: id.clone(),
+                step: index + 1,
+                total: links.len(),
+                message: format!(
+                    "Reading {} {} of {}",
+                    link.kind.slug(),
+                    index + 1,
+                    links.len()
+                ),
+            },
+        )
+        .await;
+
+        match provider.resolve(link).await {
+            Ok(resolved) => {
+                let count = resolved.songs.len();
+                collections.push(Collection {
+                    url: link.url(),
+                    kind: link.kind,
+                    name: resolved.name,
+                    cover: resolved.cover,
+                    count,
+                    error: None,
+                });
+                for song in resolved.songs {
+                    // The same song can appear in more than one link.
+                    if seen_songs.insert(song.url.clone()) {
+                        songs.push(song);
+                    }
+                }
+            }
+            Err(error) => {
+                collections.push(Collection {
+                    url: link.url(),
+                    kind: link.kind,
+                    name: link.url(),
+                    cover: None,
+                    count: 0,
+                    error: Some(error),
+                });
+            }
+        }
+    }
+
+    if songs.is_empty() {
+        let message = collections
+            .iter()
+            .find_map(|collection| collection.error.clone())
+            .unwrap_or_else(|| "No tracks could be resolved.".to_owned());
+        send(&tx, error_event(Some(id), message)).await;
+        return;
+    }
+
+    send(
+        &tx,
+        Event::Resolved {
+            id,
+            songs,
+            collections,
+        },
+    )
+    .await;
+}
+
+async fn dispatch(
+    tx: &mpsc::Sender<Event>,
+    jobs: &mut JoinSet<()>,
+    busy: &Arc<AtomicBool>,
+    command: Command,
+) -> bool {
     match command {
         Command::Ping { id } => {
             let data = serde_json::to_value(engine_info()).unwrap_or(Value::Null);
             send(tx, Event::Result { id, data }).await;
         }
-        Command::Resolve { id, .. } => {
-            send(tx, error_event(Some(id), "Resolve is not ready yet.")).await;
+        Command::Resolve { id, urls } => {
+            let tx = tx.clone();
+            let busy = Arc::clone(busy);
+            jobs.spawn(async move {
+                let Some(_busy) = Busy::acquire(busy) else {
+                    send(
+                        &tx,
+                        error_event(
+                            Some(id),
+                            "Another job is still running. Wait for it to finish.",
+                        ),
+                    )
+                    .await;
+                    return;
+                };
+                resolve_job(tx, id, urls).await;
+            });
         }
         Command::Download { id, .. } => {
             send(tx, error_event(Some(id), "Download is not ready yet.")).await;
         }
         Command::Cancel { id } => {
-            send(
-                tx,
-                Event::Result {
-                    id,
-                    data: json!({ "ok": true }),
-                },
-            )
-            .await;
+            send(tx, ok_event(id)).await;
         }
         Command::Shutdown { id } => {
-            send(
-                tx,
-                Event::Result {
-                    id,
-                    data: json!({ "bye": true }),
-                },
-            )
-            .await;
+            send(tx, bye_event(id)).await;
             return true;
         }
     }
@@ -160,8 +221,14 @@ async fn main() {
     send(&tx, Event::Booting).await;
     send(&tx, Event::Ready(engine_info())).await;
 
+    let mut jobs: JoinSet<()> = JoinSet::new();
+    let busy = Arc::new(AtomicBool::new(false));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+
     loop {
+        // Reap finished jobs so the set does not grow forever.
+        while jobs.try_join_next().is_some() {}
+
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break, // stdin closed: Electron is gone
@@ -190,58 +257,13 @@ async fn main() {
             }
         };
 
-        if dispatch(&tx, command).await {
+        if dispatch(&tx, &mut jobs, &busy, command).await {
             break;
         }
     }
 
-    // Dropping the last sender lets the writer finish and flush.
+    // Stop background jobs, then let the writer drain and flush.
+    jobs.shutdown().await;
     drop(tx);
     let _ = writer.await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(line: &str) -> Result<Command, serde_json::Error> {
-        serde_json::from_str(line)
-    }
-
-    #[test]
-    fn parses_every_command() {
-        assert!(matches!(
-            parse(r#"{"id":"1","cmd":"ping"}"#),
-            Ok(Command::Ping { .. })
-        ));
-        assert!(matches!(
-            parse(r#"{"id":"2","cmd":"resolve","urls":["a"]}"#),
-            Ok(Command::Resolve { .. })
-        ));
-        assert!(matches!(
-            parse(r#"{"id":"3","cmd":"download","urls":["a"]}"#),
-            Ok(Command::Download { .. })
-        ));
-        assert!(matches!(
-            parse(r#"{"id":"4","cmd":"cancel"}"#),
-            Ok(Command::Cancel { .. })
-        ));
-        assert!(matches!(
-            parse(r#"{"id":"5","cmd":"shutdown"}"#),
-            Ok(Command::Shutdown { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_unknown_command() {
-        assert!(parse(r#"{"id":"1","cmd":"explode"}"#).is_err());
-    }
-
-    #[test]
-    fn ready_flattens_engine_info() {
-        let value = serde_json::to_value(Event::Ready(engine_info())).unwrap();
-        assert_eq!(value["event"], "ready");
-        assert!(value.get("spotdl").is_some());
-        assert!(value.get("ffmpeg").is_some());
-    }
 }

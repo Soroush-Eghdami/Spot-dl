@@ -150,16 +150,21 @@ export const useStore = create<Store>((set) => ({
 
         case 'ready': {
           const info: EngineInfo = {
-            spotdl: event.spotdl ?? 'unknown',
+            engine: event.engine,
+            version: event.version,
+            spotdl: event.spotdl,
             ytdlp: event.ytdlp ?? null,
             python: event.python ?? '',
             ffmpeg: event.ffmpeg ?? { available: false, path: null, version: null }
           }
+          const label = info.engine
+            ? `${info.engine} ${info.version ?? ''}`.trim()
+            : `spotdl ${info.spotdl ?? 'unknown'}`
           return {
             engine: {
               status: 'ready',
               info,
-              message: `spotdl ${info.spotdl}`
+              message: label
             }
           }
         }

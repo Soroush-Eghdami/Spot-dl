@@ -167,6 +167,13 @@ Before changing anything, record how much RAM the current app uses, so every lat
 - (b) Keep Python only for that mode. (Defeats the purpose.)
 - Pick (a) unless you have a strong reason.
 
+> **Decision (recorded during 1.5):** use one credential-free path for all link
+> types by reading the public embed page, behind a `MetadataProvider` trait. The
+> live API now requires user OAuth for playlist items, so client credentials no
+> longer cover public playlists. Trade-off: the embed parser is brittle and
+> playlists cap at 100 tracks. An official-API provider can be added later as a
+> second trait implementation without touching the engine.
+
 **Done when:** pasting a track, album and playlist URL in the UI shows correct track lists.
 
 ### 1.6 Matching: find the audio source
@@ -342,16 +349,16 @@ panic = "abort"
 
 ## Progress tracker
 
-- [ ] 0.1 Toolchain
+- [x] 0.1 Toolchain
 - [ ] 0.2 Rust Book basics
-- [ ] 0.3 `docs/protocol.md`
-- [ ] 0.4 Repo layout and branch
+- [x] 0.3 `docs/protocol.md`
+- [x] 0.4 Repo layout and branch
 - [ ] 0.5 Electron RAM baseline in `docs/memory.md`
-- [ ] 1.1 Ping
-- [ ] 1.2 Typed protocol
-- [ ] 1.3 Async loop and shutdown
-- [ ] 1.4 Electron uses Rust backend
-- [ ] 1.5 Resolve
+- [x] 1.1 Ping
+- [x] 1.2 Typed protocol
+- [x] 1.3 Async loop and shutdown
+- [x] 1.4 Electron uses Rust backend
+- [x] 1.5 Resolve
 - [ ] 1.6 Matching
 - [ ] 1.7 Download v1
 - [ ] 1.8 Tags and art
