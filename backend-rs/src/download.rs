@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use crate::matcher::best_match;
 use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
@@ -134,141 +135,71 @@ pub async fn run(
     )
     .await;
 
+    // `download_one` needs an owned format because `options` moves into tasks.
+    let format = format.to_owned();
+    let options = Arc::new(options);
+    let threads = options.threads.clamp(1, 16);
+    let semaphore = Arc::new(Semaphore::new(threads));
+    let mut jobs: JoinSet<Outcome> = JoinSet::new();
+
+    for (index, song) in songs.iter().cloned().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let tx = tx.clone();
+        let id = id.clone();
+        let ytdlp = ytdlp.clone();
+        let ffmpeg = ffmpeg.clone();
+        let temp_dir = job_temp.clone();
+        let output_dir = output_dir.clone();
+        let format = format.clone();
+        let options = Arc::clone(&options);
+        let semaphore = Arc::clone(&semaphore);
+        let cancel = Arc::clone(&cancel);
+        let http = http.clone();
+        let total = songs.len();
+
+        jobs.spawn(async move {
+            // Wait for a free worker slot. A permit is released when this task
+            // finishes, so at most `threads` tracks are active at once.
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return Outcome::Cancelled;
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Outcome::Cancelled;
+            }
+
+            download_track(
+                &tx,
+                &id,
+                &song,
+                &ytdlp,
+                &ffmpeg,
+                &output_dir,
+                &temp_dir,
+                &format,
+                &options,
+                http.as_ref(),
+                index + 1,
+                total,
+                &cancel,
+            )
+            .await
+        });
+    }
+
     let mut ok = 0;
     let mut failed = 0;
     let mut skipped = 0;
-    let mut cancelled = false;
+    let mut cancelled = cancel.load(Ordering::SeqCst);
 
-    for (index, song) in songs.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-
-        let target = output_path(&output_dir, &options.output, song, format);
-        queued(&tx, &id, &song.url, index + 1, songs.len()).await;
-
-        if options.overwrite == "skip" && target.is_file() {
-            crate::send(
-                &tx,
-                Event::Track {
-                    id: id.clone(),
-                    url: song.url.clone(),
-                    state: TrackState::Skipped,
-                    progress: 100,
-                    message: "Already in your library".to_owned(),
-                    speed: None,
-                    eta: None,
-                    error: None,
-                    path: Some(target.display().to_string()),
-                },
-            )
-            .await;
-            skipped += 1;
-            continue;
-        }
-
-        searching(&tx, &id, &song.url).await;
-
-        let query = format!("{} {}", song.artist, song.title);
-        let candidates = match ytdlp.search(&query, 5).await {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                failed += 1;
-                track_error(&tx, &id, &song.url, "Search failed", error).await;
-                continue;
-            }
-        };
-
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-
-        let Some(found) = best_match(song, &candidates) else {
-            failed += 1;
-            track_error(
-                &tx,
-                &id,
-                &song.url,
-                "No match",
-                "No good YouTube match was found for this track.".to_owned(),
-            )
-            .await;
-            continue;
-        };
-
-        match download_one(
-            &tx,
-            &id,
-            song,
-            &ytdlp,
-            &ffmpeg,
-            &found.candidate.url(),
-            &job_temp,
-            format,
-            &options,
-            &cancel,
-        )
-        .await
-        {
-            Ok(temp_file) => {
-                track_progress(
-                    &tx,
-                    &id,
-                    &song.url,
-                    TrackState::Metadata,
-                    100,
-                    "Writing tags",
-                    None,
-                    None,
-                )
-                .await;
-
-                let cover = if options.skip_album_art {
-                    None
-                } else {
-                    fetch_cover(http.as_ref(), song.cover.as_deref()).await
-                };
-                if let Err(error) = tags::write(&temp_file, song, cover) {
-                    failed += 1;
-                    track_error(&tx, &id, &song.url, "Could not write tags", error).await;
-                    continue;
-                }
-
-                match move_file(&temp_file, &target) {
-                    Ok(()) => {
-                        crate::send(
-                            &tx,
-                            Event::Track {
-                                id: id.clone(),
-                                url: song.url.clone(),
-                                state: TrackState::Done,
-                                progress: 100,
-                                message: "Downloaded".to_owned(),
-                                speed: None,
-                                eta: None,
-                                error: None,
-                                path: Some(target.display().to_string()),
-                            },
-                        )
-                        .await;
-                        ok += 1;
-                    }
-                    Err(error) => {
-                        failed += 1;
-                        track_error(&tx, &id, &song.url, "Could not save the file", error).await;
-                    }
-                }
-            }
-            Err(TrackError::Cancelled) => {
-                cancelled = true;
-                break;
-            }
-            Err(TrackError::Failed(message)) => {
-                failed += 1;
-                track_error(&tx, &id, &song.url, "Download failed", message).await;
-            }
+    while let Some(joined) = jobs.join_next().await {
+        match joined {
+            Ok(Outcome::Ok) => ok += 1,
+            Ok(Outcome::Skipped) => skipped += 1,
+            Ok(Outcome::Failed) => failed += 1,
+            Ok(Outcome::Cancelled) | Err(_) => cancelled = true,
         }
     }
 
@@ -286,6 +217,147 @@ pub async fn run(
         },
     )
     .await;
+}
+
+/// One track, from search to the final file. Runs inside a worker task.
+#[allow(clippy::too_many_arguments)]
+async fn download_track(
+    tx: &mpsc::Sender<Event>,
+    id: &str,
+    song: &SongMeta,
+    ytdlp: &YtDlp,
+    ffmpeg: &Path,
+    output_dir: &Path,
+    temp_dir: &Path,
+    format: &str,
+    options: &DownloadOptions,
+    http: Option<&reqwest::Client>,
+    index: usize,
+    total: usize,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let target = output_path(output_dir, &options.output, song, format);
+    queued(tx, id, &song.url, index, total).await;
+
+    if options.overwrite == "skip" && target.is_file() {
+        crate::send(
+            tx,
+            Event::Track {
+                id: id.to_owned(),
+                url: song.url.clone(),
+                state: TrackState::Skipped,
+                progress: 100,
+                message: "Already in your library".to_owned(),
+                speed: None,
+                eta: None,
+                error: None,
+                path: Some(target.display().to_string()),
+            },
+        )
+        .await;
+        return Outcome::Skipped;
+    }
+
+    searching(tx, id, &song.url).await;
+
+    let query = format!("{} {}", song.artist, song.title);
+    let candidates = match ytdlp.search(&query, 5).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            // A cancelled search usually means the child was killed; do not
+            // report it as a failed track.
+            if cancel.load(Ordering::SeqCst) {
+                return Outcome::Cancelled;
+            }
+            track_error(tx, id, &song.url, "Search failed", error).await;
+            return Outcome::Failed;
+        }
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        return Outcome::Cancelled;
+    }
+
+    let Some(found) = best_match(song, &candidates) else {
+        track_error(
+            tx,
+            id,
+            &song.url,
+            "No match",
+            "No good YouTube match was found for this track.".to_owned(),
+        )
+        .await;
+        return Outcome::Failed;
+    };
+
+    match download_one(
+        tx,
+        id,
+        song,
+        ytdlp,
+        ffmpeg,
+        &found.candidate.url(),
+        temp_dir,
+        format,
+        options,
+        cancel,
+    )
+    .await
+    {
+        Ok(temp_file) => {
+            track_progress(
+                tx,
+                id,
+                &song.url,
+                TrackState::Metadata,
+                100,
+                "Writing tags",
+                None,
+                None,
+            )
+            .await;
+
+            let cover = if options.skip_album_art {
+                None
+            } else {
+                fetch_cover(http, song.cover.as_deref()).await
+            };
+            if let Err(error) = tags::write(&temp_file, song, cover) {
+                track_error(tx, id, &song.url, "Could not write tags", error).await;
+                return Outcome::Failed;
+            }
+
+            match move_file(&temp_file, &target) {
+                Ok(()) => {
+                    crate::send(
+                        tx,
+                        Event::Track {
+                            id: id.to_owned(),
+                            url: song.url.clone(),
+                            state: TrackState::Done,
+                            progress: 100,
+                            message: "Downloaded".to_owned(),
+                            speed: None,
+                            eta: None,
+                            error: None,
+                            path: Some(target.display().to_string()),
+                        },
+                    )
+                    .await;
+                    Outcome::Ok
+                }
+                Err(error) => {
+                    track_error(tx, id, &song.url, "Could not save the file", error).await;
+                    Outcome::Failed
+                }
+            }
+        }
+        Err(TrackError::Cancelled) => Outcome::Cancelled,
+        Err(TrackError::Failed(message)) => {
+            track_error(tx, id, &song.url, "Download failed", message).await;
+            Outcome::Failed
+        }
+    }
 }
 
 /// Read songs from the cache, resolving anything the user has not loaded yet.
@@ -359,7 +431,9 @@ async fn download_one(
         .arg(video_url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Shutdown aborts the job; never leave yt-dlp behind.
+        .kill_on_drop(true);
 
     let mut child = command
         .spawn()
@@ -383,6 +457,10 @@ async fn download_one(
 
     let mut lines = BufReader::new(stdout).lines();
     let mut last_emit: Option<Instant> = None;
+    // One timer for the whole download. Recreating a sleep inside `select!`
+    // meant a chatty yt-dlp could starve the cancel check.
+    let mut cancel_tick = tokio::time::interval(Duration::from_millis(250));
+    cancel_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -429,7 +507,7 @@ async fn download_one(
                     .await;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+            _ = cancel_tick.tick() => {
                 if cancel.load(Ordering::SeqCst) {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -763,6 +841,14 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::copy(from, to).map_err(|error| format!("Could not save the file: {error}"))?;
     let _ = std::fs::remove_file(from);
     Ok(())
+}
+
+/// What one worker did, so the job can build the `complete` summary.
+enum Outcome {
+    Ok,
+    Skipped,
+    Failed,
+    Cancelled,
 }
 
 enum TrackError {

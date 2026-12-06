@@ -134,14 +134,14 @@ pub struct Collection {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FfmpegInfo {
     pub available: bool,
     pub path: Option<String>,
     pub version: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineInfo {
     pub engine: String,
     pub version: String,

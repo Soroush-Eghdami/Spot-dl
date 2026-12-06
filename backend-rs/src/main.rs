@@ -22,7 +22,9 @@ use tokio::task::JoinSet;
 
 use download::SongCache;
 use metadata::{EmbedProvider, MetadataProvider, parse_link};
-use protocol::{Collection, Command, Event, bye_event, engine_info, error_event, ok_event};
+use protocol::{
+    Collection, Command, EngineInfo, Event, bye_event, engine_info, error_event, ok_event,
+};
 
 /// Events are small; 256 queued is plenty even while resolving.
 const CHANNEL_SIZE: usize = 256;
@@ -42,6 +44,15 @@ impl Drop for Busy {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// Everything a command needs besides the event channel and job set.
+struct State {
+    busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    cache: SongCache,
+    /// Computed once: `yt-dlp --version` is slow, and `ping` should be fast.
+    info: Arc<EngineInfo>,
 }
 
 pub(crate) async fn send(tx: &mpsc::Sender<Event>, event: Event) {
@@ -164,20 +175,18 @@ async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>,
 async fn dispatch(
     tx: &mpsc::Sender<Event>,
     jobs: &mut JoinSet<()>,
-    busy: &Arc<AtomicBool>,
-    cancel: &Arc<AtomicBool>,
-    cache: &SongCache,
+    state: &State,
     command: Command,
 ) -> bool {
     match command {
         Command::Ping { id } => {
-            let data = serde_json::to_value(engine_info()).unwrap_or(Value::Null);
+            let data = serde_json::to_value(&*state.info).unwrap_or(Value::Null);
             send(tx, Event::Result { id, data }).await;
         }
         Command::Resolve { id, urls } => {
             let tx = tx.clone();
-            let busy = Arc::clone(busy);
-            let cache = Arc::clone(cache);
+            let busy = Arc::clone(&state.busy);
+            let cache = Arc::clone(&state.cache);
             jobs.spawn(async move {
                 let Some(_busy) = Busy::acquire(busy) else {
                     send(
@@ -195,9 +204,9 @@ async fn dispatch(
         }
         Command::Download { id, urls, options } => {
             let tx = tx.clone();
-            let busy = Arc::clone(busy);
-            let cancel = Arc::clone(cancel);
-            let cache = Arc::clone(cache);
+            let busy = Arc::clone(&state.busy);
+            let cancel = Arc::clone(&state.cancel);
+            let cache = Arc::clone(&state.cache);
             jobs.spawn(async move {
                 let Some(_busy) = Busy::acquire(busy) else {
                     send(
@@ -214,7 +223,7 @@ async fn dispatch(
             });
         }
         Command::Cancel { id } => {
-            cancel.store(true, Ordering::SeqCst);
+            state.cancel.store(true, Ordering::SeqCst);
             send(tx, ok_event(id)).await;
         }
         Command::Shutdown { id } => {
@@ -249,12 +258,17 @@ async fn main() {
     });
 
     send(&tx, Event::Booting).await;
-    send(&tx, Event::Ready(engine_info())).await;
+
+    let info = Arc::new(engine_info());
+    send(&tx, Event::Ready((*info).clone())).await;
 
     let mut jobs: JoinSet<()> = JoinSet::new();
-    let busy = Arc::new(AtomicBool::new(false));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cache: SongCache = Arc::new(Mutex::new(HashMap::new()));
+    let state = State {
+        busy: Arc::new(AtomicBool::new(false)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cache: Arc::new(Mutex::new(HashMap::new())),
+        info,
+    };
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     loop {
@@ -289,7 +303,7 @@ async fn main() {
             }
         };
 
-        if dispatch(&tx, &mut jobs, &busy, &cancel, &cache, command).await {
+        if dispatch(&tx, &mut jobs, &state, command).await {
             break;
         }
     }

@@ -240,6 +240,14 @@ Before changing anything, record how much RAM the current app uses, so every lat
 
 **Concepts:** `tokio::sync::Semaphore` (limit to `threads`), `JoinSet`, `CancellationToken` (`tokio-util`) or killing the child process, `Path::exists`.
 
+> **In progress:** downloads now run in a `JoinSet` with a `Semaphore` capped by
+> `threads` (1–16). Verified with 4 tracks at `threads=4`: two finished and two
+> hit a YouTube search timeout; re-running with `skip` skipped the two existing
+> files and downloaded the other two. Also fixed three reliability issues:
+> `yt-dlp` children get `kill_on_drop`, the cancel timer is no longer recreated
+> inside `select!`, and engine info is computed once so `ping` cannot block the
+> command loop. A cancel test from the UI is still pending.
+
 **Task:**
 - Download many tracks concurrently, capped by `threads`.
 - `overwrite = skip` skips existing files.

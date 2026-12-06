@@ -14,6 +14,7 @@ use crate::tools;
 /// How long a five-result search may take before we give up.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
 pub struct YtDlp {
     path: PathBuf,
 }
@@ -48,6 +49,9 @@ impl YtDlp {
             ])
             .arg(&target)
             .stdin(Stdio::null())
+            // If the timeout or a shutdown drops this future, do not leave
+            // yt-dlp running in the background.
+            .kill_on_drop(true)
             .output();
 
         let output = tokio::time::timeout(SEARCH_TIMEOUT, run)

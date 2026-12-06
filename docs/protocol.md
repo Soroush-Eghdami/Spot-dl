@@ -258,8 +258,9 @@ A failed link still produces a collection with `count: 0` and `error`.
 
 1. **One job at a time.** `resolve` and `download` refuse to start if another job
    is running (`error`: "Another job is still running...").
-2. **Cancel is cooperative.** It sets a flag; the active track finishes, then
-   the job sends `complete` with `cancelled: true`.
+2. **Cancel is cooperative.** It sets a flag; running child processes are
+   stopped and the job sends `complete` with `cancelled: true`. Tracks that
+   already finished keep their counts.
 3. **Shutdown is clean.** Cancel any job, reply `result`, exit 0. Closing stdin
    also exits 0.
 4. **Bad input never crashes the loop.** Invalid JSON is ignored; unknown
@@ -273,6 +274,7 @@ A failed link still produces a collection with `count: 0` and `error`.
 - [x] `download` emits the same `track` states and throttling
 - [x] `complete` counts match Python for ok/failed/skipped/cancelled
 - [x] tags and cover art are written, `skipAlbumArt` is honored
-- [ ] `cancel` stops after the current track
+- [x] downloads run concurrently, capped by `threads`
+- [ ] `cancel` end to end (flag and child kill are wired, UI test pending)
 - [x] `shutdown` and EOF exit 0
 - [x] malformed/unknown commands do not kill the process
