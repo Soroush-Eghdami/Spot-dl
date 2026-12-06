@@ -8,6 +8,7 @@ mod matcher;
 mod metadata;
 mod protocol;
 mod source;
+mod tags;
 mod tools;
 
 use std::collections::{HashMap, HashSet};

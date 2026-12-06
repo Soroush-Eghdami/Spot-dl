@@ -64,6 +64,12 @@ impl EmbedProvider {
         Ok(Self { http })
     }
 
+    /// Shared client for other downloads (cover art), so we do not build one
+    /// per track.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     async fn fetch(&self, link: &SpotifyLink) -> Result<EmbedEntity, String> {
         let url = format!(
             "https://open.spotify.com/embed/{}/{}",

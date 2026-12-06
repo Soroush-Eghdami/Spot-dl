@@ -19,6 +19,7 @@ use crate::matcher::best_match;
 use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
 use crate::protocol::{DownloadOptions, Event, SongMeta, TrackState, error_event};
 use crate::source::YtDlp;
+use crate::tags;
 use crate::tools;
 
 /// Songs resolved earlier, keyed by their canonical Spotify URL.
@@ -31,6 +32,9 @@ const EMIT_EVERY: Duration = Duration::from_millis(120);
 const MAX_SEGMENT: usize = 150;
 
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "flac", "ogg", "opus", "wav"];
+
+/// Keep a runaway cover from eating memory; real Spotify art is well under 1 MB.
+const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn run(
     tx: mpsc::Sender<Event>,
@@ -60,7 +64,10 @@ pub async fn run(
         return;
     }
 
-    let songs = match gather_songs(&requested, &cache).await {
+    let provider = EmbedProvider::new().ok();
+    // Reuse the metadata client for covers; cloning a reqwest client is cheap.
+    let http = provider.as_ref().map(|provider| provider.client().clone());
+    let songs = match gather_songs(&requested, &cache, provider.as_ref()).await {
         Ok(songs) => songs,
         Err(message) => {
             crate::send(&tx, error_event(Some(id), message)).await;
@@ -205,30 +212,55 @@ pub async fn run(
         )
         .await
         {
-            Ok(temp_file) => match move_file(&temp_file, &target) {
-                Ok(()) => {
-                    crate::send(
-                        &tx,
-                        Event::Track {
-                            id: id.clone(),
-                            url: song.url.clone(),
-                            state: TrackState::Done,
-                            progress: 100,
-                            message: "Downloaded".to_owned(),
-                            speed: None,
-                            eta: None,
-                            error: None,
-                            path: Some(target.display().to_string()),
-                        },
-                    )
-                    .await;
-                    ok += 1;
-                }
-                Err(error) => {
+            Ok(temp_file) => {
+                track_progress(
+                    &tx,
+                    &id,
+                    &song.url,
+                    TrackState::Metadata,
+                    100,
+                    "Writing tags",
+                    None,
+                    None,
+                )
+                .await;
+
+                let cover = if options.skip_album_art {
+                    None
+                } else {
+                    fetch_cover(http.as_ref(), song.cover.as_deref()).await
+                };
+                if let Err(error) = tags::write(&temp_file, song, cover) {
                     failed += 1;
-                    track_error(&tx, &id, &song.url, "Could not save the file", error).await;
+                    track_error(&tx, &id, &song.url, "Could not write tags", error).await;
+                    continue;
                 }
-            },
+
+                match move_file(&temp_file, &target) {
+                    Ok(()) => {
+                        crate::send(
+                            &tx,
+                            Event::Track {
+                                id: id.clone(),
+                                url: song.url.clone(),
+                                state: TrackState::Done,
+                                progress: 100,
+                                message: "Downloaded".to_owned(),
+                                speed: None,
+                                eta: None,
+                                error: None,
+                                path: Some(target.display().to_string()),
+                            },
+                        )
+                        .await;
+                        ok += 1;
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        track_error(&tx, &id, &song.url, "Could not save the file", error).await;
+                    }
+                }
+            }
             Err(TrackError::Cancelled) => {
                 cancelled = true;
                 break;
@@ -257,9 +289,12 @@ pub async fn run(
 }
 
 /// Read songs from the cache, resolving anything the user has not loaded yet.
-async fn gather_songs(requested: &[String], cache: &SongCache) -> Result<Vec<SongMeta>, String> {
+async fn gather_songs(
+    requested: &[String],
+    cache: &SongCache,
+    provider: Option<&EmbedProvider>,
+) -> Result<Vec<SongMeta>, String> {
     let mut songs = Vec::new();
-    let mut provider: Option<EmbedProvider> = None;
 
     for url in requested {
         let cached = cache.lock().ok().and_then(|songs| songs.get(url).cloned());
@@ -271,11 +306,7 @@ async fn gather_songs(requested: &[String], cache: &SongCache) -> Result<Vec<Son
         let Some(link) = parse_link(url) else {
             continue;
         };
-
-        if provider.is_none() {
-            provider = Some(EmbedProvider::new()?);
-        }
-        let Some(provider) = provider.as_ref() else {
+        let Some(provider) = provider else {
             continue;
         };
         if let Ok(resolved) = provider.resolve(&link).await
@@ -476,6 +507,26 @@ fn parse_progress(line: &str) -> Option<Progress> {
         speed,
         eta,
     })
+}
+
+/// Cover art is a nicety: any failure just means a file without a picture.
+async fn fetch_cover(http: Option<&reqwest::Client>, url: Option<&str>) -> Option<Vec<u8>> {
+    let http = http?;
+    let url = url?;
+
+    let response = http.get(url).send().await.ok()?.error_for_status().ok()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > MAX_COVER_BYTES)
+    {
+        return None;
+    }
+
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    Some(bytes.to_vec())
 }
 
 fn friendly_error(stderr: &str) -> String {

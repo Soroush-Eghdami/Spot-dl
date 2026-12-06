@@ -46,7 +46,6 @@ pub struct DownloadOptions {
     pub threads: usize,
     #[allow(dead_code)] // lyrics arrive later
     pub generate_lrc: bool,
-    #[allow(dead_code)] // tagging and art arrive with 1.8
     pub skip_album_art: bool,
     pub output: String,
 }

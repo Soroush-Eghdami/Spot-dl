@@ -226,6 +226,15 @@ Before changing anything, record how much RAM the current app uses, so every lat
 
 **Done when:** the file shows full metadata and cover art in your music player.
 
+> **Implemented:** tags are written with `lofty` right after conversion, before
+> the file is moved into place. Title, artist, year and cover come from the
+> embed payload; album and track number are filled for album links only. The
+> public embed page has no album name for standalone track links and no release
+> year for albums, so those fields stay empty there (see `docs/protocol.md`).
+> `skipAlbumArt` skips the cover download. Verified with ffprobe: a track link
+> got title/artist/date plus a 640×640 cover; an album track got album and
+> track number; `skipAlbumArt` left an audio-only file.
+
 ### 1.9 Playlists, concurrency, skip, cancel
 **Goal:** feature parity with the settings table.
 
@@ -378,7 +387,7 @@ panic = "abort"
 - [x] 1.5 Resolve
 - [x] 1.6 Matching
 - [x] 1.7 Download v1
-- [ ] 1.8 Tags and art
+- [x] 1.8 Tags and art
 - [ ] 1.9 Concurrency, skip, cancel
 - [ ] 1.10 Settings mapping
 - [ ] 1.11 Hardening

@@ -169,6 +169,21 @@ Per-track state change. This is the only high-frequency event.
 
 Progress is throttled by the backend (roughly every 120 ms per track).
 
+### Tags and cover art (Rust)
+
+After `converting`, the engine writes title, artist, album (when known), year,
+album track number and the cover into the audio file with `lofty`. The cover is
+downloaded from the URL in `SongMeta`; `skipAlbumArt: true` skips that download.
+Tagging a track is best-effort for the cover (a missing image still leaves a
+valid, tagged file) but a failed tag write fails that track.
+
+Spotify's public embed payload limits what can be filled:
+
+- standalone track links: year and cover, but no album name;
+- album links: album name and track number, but no release year;
+- playlist tracks: the playlist cover and no album name (the embed does not
+  include per-track albums).
+
 ### `complete`
 
 Final summary for a `download` job.
@@ -257,6 +272,7 @@ A failed link still produces a collection with `count: 0` and `error`.
 - [x] `resolve` supports track/album/playlist/artist (playlists cap at 100)
 - [x] `download` emits the same `track` states and throttling
 - [x] `complete` counts match Python for ok/failed/skipped/cancelled
+- [x] tags and cover art are written, `skipAlbumArt` is honored
 - [ ] `cancel` stops after the current track
 - [x] `shutdown` and EOF exit 0
 - [x] malformed/unknown commands do not kill the process
