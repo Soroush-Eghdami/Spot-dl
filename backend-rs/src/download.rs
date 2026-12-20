@@ -1050,43 +1050,31 @@ mod tests {
 
     #[test]
     fn renders_the_default_template() {
+        let base = Path::new("C:\\Music");
         let path = output_path(
-            Path::new("C:\\Music"),
+            base,
             "{artists} - {title}.{output-ext}",
             &song("A/B", "Artist"),
             "mp3",
         );
-        assert_eq!(path, Path::new("C:\\Music\\Artist - A B.mp3"));
+        assert_eq!(path, base.join("Artist - A B.mp3"));
     }
 
     #[test]
     fn keeps_folders_but_blocks_traversal() {
-        let path = output_path(
-            Path::new("C:\\Music"),
-            "{album}/{title}",
-            &song("Song", "Artist"),
-            "mp3",
-        );
-        assert_eq!(path, Path::new("C:\\Music\\Album\\Song.mp3"));
+        let base = Path::new("C:\\Music");
+        let path = output_path(base, "{album}/{title}", &song("Song", "Artist"), "mp3");
+        assert_eq!(path, base.join("Album").join("Song.mp3"));
 
-        let tricky = output_path(
-            Path::new("C:\\Music"),
-            "../{title}",
-            &song("Song", "Artist"),
-            "mp3",
-        );
-        assert_eq!(tricky, Path::new("C:\\Music\\Song.mp3"));
+        let tricky = output_path(base, "../{title}", &song("Song", "Artist"), "mp3");
+        assert_eq!(tricky, base.join("Song.mp3"));
     }
 
     #[test]
     fn appends_a_missing_extension() {
-        let path = output_path(
-            Path::new("C:\\Music"),
-            "{title}",
-            &song("Song", "Artist"),
-            "flac",
-        );
-        assert_eq!(path, Path::new("C:\\Music\\Song.flac"));
+        let base = Path::new("C:\\Music");
+        let path = output_path(base, "{title}", &song("Song", "Artist"), "flac");
+        assert_eq!(path, base.join("Song.flac"));
     }
 
     #[test]
