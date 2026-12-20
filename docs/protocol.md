@@ -275,6 +275,6 @@ A failed link still produces a collection with `count: 0` and `error`.
 - [x] `complete` counts match Python for ok/failed/skipped/cancelled
 - [x] tags and cover art are written, `skipAlbumArt` is honored
 - [x] downloads run concurrently, capped by `threads`
-- [ ] `cancel` end to end (flag and child kill are wired, UI test pending)
+- [x] `cancel` stops the job, kills running children, and reports `cancelled: true`
 - [x] `shutdown` and EOF exit 0
 - [x] malformed/unknown commands do not kill the process

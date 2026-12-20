@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
@@ -35,11 +36,19 @@ impl YtDlp {
         &self.path
     }
 
-    /// Run `ytsearchN:<query>` and parse each JSON line.
-    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Candidate>, String> {
+    /// Run `ytsearchN:<query>` and parse each JSON line. Stops early when the
+    /// job's cancel flag is set; dropping the future also kills the child
+    /// (`kill_on_drop`).
+    pub async fn search_with_cancel(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Candidate>, String> {
         let target = format!("ytsearch{limit}:{query}");
 
-        let run = Command::new(&self.path)
+        let mut command = Command::new(&self.path);
+        command
             .args([
                 "--dump-json",
                 "--skip-download",
@@ -49,15 +58,32 @@ impl YtDlp {
             ])
             .arg(&target)
             .stdin(Stdio::null())
-            // If the timeout or a shutdown drops this future, do not leave
-            // yt-dlp running in the background.
-            .kill_on_drop(true)
-            .output();
+            // If the timeout, cancel or a shutdown drops this future, do not
+            // leave yt-dlp running in the background.
+            .kill_on_drop(true);
 
-        let output = tokio::time::timeout(SEARCH_TIMEOUT, run)
-            .await
-            .map_err(|_| "YouTube took too long to answer. Please try again.".to_owned())?
-            .map_err(|error| format!("Could not start yt-dlp: {error}"))?;
+        let run = command.output();
+        tokio::pin!(run);
+
+        let deadline = Instant::now() + SEARCH_TIMEOUT;
+        let mut ticker = tokio::time::interval(Duration::from_millis(200));
+        ticker.tick().await;
+
+        let output = loop {
+            tokio::select! {
+                result = &mut run => {
+                    break result.map_err(|error| format!("Could not start yt-dlp: {error}"))?;
+                }
+                _ = ticker.tick() => {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err("Search cancelled.".to_owned());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("YouTube took too long to answer. Please try again.".to_owned());
+                    }
+                }
+            }
+        };
 
         if !output.status.success() {
             return Err(friendly_error(&String::from_utf8_lossy(&output.stderr)));
@@ -145,7 +171,7 @@ mod tests {
         };
 
         let candidates = source
-            .search("Duran Duran Hungry Like the Wolf", 5)
+            .search_with_cancel("Duran Duran Hungry Like the Wolf", 5, None)
             .await
             .expect("search works");
         for candidate in &candidates {
@@ -188,7 +214,10 @@ mod tests {
         let mut matched = 0;
         for song in &sample {
             let query = format!("{} {}", song.artist, song.title);
-            let candidates = source.search(&query, 5).await.unwrap_or_default();
+            let candidates = source
+                .search_with_cancel(&query, 5, None)
+                .await
+                .unwrap_or_default();
             match best_match(song, &candidates) {
                 Some(found) => {
                     let diff = found

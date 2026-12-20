@@ -261,7 +261,7 @@ async fn download_track(
     searching(tx, id, &song.url).await;
 
     let query = format!("{} {}", song.artist, song.title);
-    let candidates = match ytdlp.search(&query, 5).await {
+    let candidates = match ytdlp.search_with_cancel(&query, 5, Some(cancel)).await {
         Ok(candidates) => candidates,
         Err(error) => {
             // A cancelled search usually means the child was killed; do not
