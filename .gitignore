@@ -8,6 +8,13 @@ backend-rs/vendor/
 graphify-out/
 Electron/graphify-out/
 
+# Tauri build output and generated sidecars
+Tauri/node_modules/
+Tauri/dist/
+Tauri/src-tauri/target/
+Tauri/src-tauri/gen/schemas/
+Tauri/src-tauri/binaries/
+
 # Editors / OS
 .DS_Store
 Thumbs.db

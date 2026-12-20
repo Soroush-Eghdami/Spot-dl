@@ -1,11 +1,14 @@
 # Backend protocol (v1)
 
 The Electron app starts the backend once and talks to it over **stdin/stdout**.
+The `spotdl-backend` binary is now a thin wrapper around the Rust library and
+keeps that contract for Electron and headless testing. Tauri calls the library
+directly instead (see [Tauri in-process bridge](#tauri-in-process-bridge)).
 One JSON object per line, UTF-8, no pretty printing. Library output must never
 reach stdout — stdout is protocol only.
 
 Reference implementations: `Electron/backend/spotdl_backend.py` (Python) and
-`backend-rs/` (Rust).
+`backend-rs/` (Rust library plus wrapper).
 
 The Rust engine reads public Spotify metadata from the **embed player page**.
 It needs no credentials and no login. Playlist embeds cap at 100 tracks (verified
@@ -210,6 +213,44 @@ Optional `detail` carries a traceback/log detail. The UI shows `message`.
 
 Not sent by the backend. Electron synthesizes it when the child process dies,
 so the UI can show "engine stopped".
+
+## Tauri in-process bridge
+
+The Tauri shell (`Tauri/src-tauri`) depends on `spotdl-backend` as a library;
+there is no child backend process. `Engine::resolve(id, urls, tx)` and
+`Engine::download(id, urls, options, tx)` send the same `Event` variants shown
+above into a bounded `tokio::sync::mpsc::channel(256)`. A forwarder task emits
+each event on the Tauri event `backend:event`, and the UI's `api.ts` listens to
+it. Call results are returned directly as typed values instead of `resolved`
+being the only source of the result:
+
+| Tauri command | Arguments | Returns |
+|---------------|-----------|---------|
+| `ping` | — | `EngineInfo` |
+| `resolve` | `urls: string[]` | `ResolveResult` (`songs`, `collections`) |
+| `download` | `urls: string[]`, `options` | `DownloadResult` (`total`, `ok`, `failed`, `skipped`, `cancelled`) |
+| `cancel` | — | `null` |
+| `get_settings` | — | `AppSettings` |
+| `save_settings` | `patch: Partial<AppSettings>` | saved `AppSettings` |
+| `pick_folder` | — | folder path or `null` |
+| `open_path` | `target: string` | `null` |
+| `open_external` | `url: string` | `null` (`http`/`https` only) |
+| `read_clipboard` | — | clipboard text |
+| `app_version` | — | app version string |
+| `open_logs` | — | `null` (opens the app log folder) |
+
+Notes:
+
+- `booting` and `ready` events are only sent by the wrapper binary. The Tauri UI
+  calls `ping` on mount and feeds the result into the same `ready` state.
+- Failed commands reject with a plain error string; `api.ts` maps
+  `ping`/`resolve`/`download`/`cancel` to the existing `ApiResult` shape.
+- Settings are stored in Tauri's app-config directory (`settings.json`). The
+  Spotify client secret is stripped from that file and kept in the OS keychain
+  via `keyring` (service `com.soroush.spotifydl`, account
+  `spotify-client-secret`).
+- The Tauri capability allows `core:default` only; folder picker and opener are
+  called from Rust commands, not directly from JS.
 
 ## Data shapes
 

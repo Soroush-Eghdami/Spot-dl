@@ -330,6 +330,29 @@ Move settings to Tauri's app-config dir. Store the Spotify client secret using t
 ### 2.6 Sidecars
 Bundle `yt-dlp` (and `ffmpeg`) as Tauri **sidecar** binaries so users don't install anything. Check each tool's license before redistributing.
 
+> **Implemented:** the Tauri v2 app lives in `Tauri/` (`Tauri/src/renderer` is
+> the copied React UI; `Tauri/src-tauri` is the Rust shell). `backend-rs` is
+> now a library (`spotdl_backend`) exposing `Engine::resolve`/`download` with
+> events over a bounded `mpsc` channel; `backend-rs/src/main.rs` is a thin
+> stdin/stdout wrapper around it. Tauri commands forward engine events on
+> `backend:event` and return typed results; `api.ts` wraps `invoke`/`listen` and
+> attaches to `window.api`, so the UI is unchanged. Settings live in
+> `%APPDATA%\com.soroush.spotifydl\settings.json`; the Spotify client secret is
+> stripped from JSON and stored with `keyring` in the OS keychain (temporary
+> keychain round-trip test passed). `yt-dlp` and `ffmpeg` are configured as
+> Tauri `externalBin` sidecars; `scripts/prepare-tauri-sidecars.ps1` stages the
+> target-suffixed binaries (gitignored). ffmpeg's GPL/LGPL build license is
+> noted in the README for redistribution. Verified live in the debug app:
+> `ping` reports sidecar tools from beside the app exe, the React UI resolves a
+> Spotify track (1 track, Blinding Lights) with `resolving`/`progress`/`resolved`
+> events, settings save sanitizes invalid values and strips the secret from
+> JSON while the secret round-trips through the keychain, clipboard reading
+> works, and a download flows through `download-start`/`track`/`complete`;
+> YouTube's bot check and a DRM-protected SoundCloud result surfaced cleanly in
+> the UI as failed tracks (the engine retries network failures). Tauri
+> typecheck/build, `cargo fmt --check`, `cargo clippy --all-targets -D warnings`
+> and tests pass.
+
 **Phase 2 done when:** the Tauri app does everything the Electron one did.
 
 ---
@@ -429,7 +452,7 @@ panic = "abort"
 - [x] 1.9 Concurrency, skip, cancel
 - [x] 1.10 Settings mapping
 - [x] 1.11 Hardening
-- [ ] 2.x Tauri migration
+- [x] 2.x Tauri migration
 - [ ] 3.x Packaging and release
 
 ---

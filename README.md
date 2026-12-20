@@ -2,13 +2,14 @@
 
 A dark, warm desktop app for turning Spotify links into local audio files.
 
-The repository holds two generations of the app while the rewrite is in progress:
+The repository holds the Rust rewrite in progress:
 
 | Path | What it is |
 |------|------------|
-| `backend-rs/` | Rust download engine (`spotdl-backend`), the new backend |
-| `Electron/` | The current desktop shell and the old Python/`spotdl` backend |
-| `docs/protocol.md` | JSON-lines contract between the UI and the backend |
+| `Tauri/` | Current desktop shell (Tauri v2 + the same React UI), running the Rust engine in-process |
+| `backend-rs/` | Rust download engine library (`spotdl-backend`) plus a thin stdin/stdout wrapper binary |
+| `Electron/` | Legacy Electron shell and the original Python/`spotdl` backend |
+| `docs/protocol.md` | JSON-lines contract and the Tauri in-process bridge |
 | `docs/memory.md` | RAM measurements and targets |
 | `build_plan.md` | The step-by-step plan and decisions |
 
@@ -28,11 +29,14 @@ through official channels where you can.
 - **Phase 1 (Rust backend):** implemented — resolve, match, download, tags and
   cover art, concurrency, skip, cancel, settings mapping and hardening
   (timeouts, retries, clear missing-tool errors, credential-safe logging).
-  Live RAM checkpoints and the switch to daily use are the remaining Phase 1
-  wrap-up.
-- **Electron shell:** runs the Python backend by default; set `BACKEND=rust` to
-  use `backend-rs/target/debug/spotdl-backend.exe`.
-- **Phase 2 (Tauri):** next.
+- **Phase 2 (Tauri shell):** implemented — the Tauri app runs the engine
+  in-process, the React UI talks to it through a thin `invoke`/`listen` wrapper,
+  settings live in Tauri's app-config directory with the Spotify client secret
+  in the OS keychain, and `yt-dlp`/`ffmpeg` are wired as sidecars.
+- **Next (Phase 3):** installers, release cleanup, licenses/CI and memory
+  checkpoints.
+- The Electron app remains in `Electron/` for reference; it still runs the
+  Python backend by default, or the Rust wrapper with `BACKEND=rust`.
 
 ## Rust engine settings
 
@@ -61,23 +65,30 @@ bot check) are retried with short backoff; downloads with no output for 60
 seconds are stopped. Missing `yt-dlp` or `ffmpeg` shows a clear error instead of
 crashing the engine.
 
+## Settings and secrets (Tauri)
+
+- Settings are stored in `%APPDATA%\com.soroush.spotifydl\settings.json` on
+  Windows (Tauri's app-config directory on other platforms).
+- The Spotify client secret is **never written to that JSON**. It is stored in
+  the OS keychain (Windows Credential Manager, macOS Keychain, Secret Service
+  on Linux) under service `com.soroush.spotifydl` and account
+  `spotify-client-secret`. Saving an empty secret deletes the entry. The Rust
+  engine still ignores Spotify credentials; they are stored only for the UI.
+- If the keychain cannot be read or written, the app keeps working with defaults
+  or reports a clear save error.
+
 ## Requirements
 
-- **Node 22+** for the Electron/React UI
-- **ffmpeg** on `PATH`, or set `FFMPEG_PATH`
-- **yt-dlp** (`backend-rs/vendor/yt-dlp.exe` for dev, or set `YTDLP_PATH`)
-- Rust toolchain (stable) to build `backend-rs`
-- Python 3.12+ only if you still run the old Python backend
-
-Fetch the dev `yt-dlp` sidecar:
-
-```powershell
-pwsh scripts/fetch-ytdlp.ps1
-```
+- **Node 22+** for the React/Vite UI and Tauri CLI
+- **Rust** stable toolchain
+- **Windows:** WebView2 Runtime (usually preinstalled) and MSVC build tools
+- **ffmpeg** and **yt-dlp** locally to prepare the bundled sidecars (see below);
+  end users get them next to the packaged app
+- **Python 3.12+** only if you run the legacy Python backend
 
 ## Build and run
 
-Rust engine:
+Standalone Rust engine wrapper (useful without a UI):
 
 ```powershell
 cd backend-rs
@@ -87,12 +98,63 @@ cargo test
 cargo build
 ```
 
-Electron UI with the Rust engine:
+### Tauri app
+
+Prepare the sidecars once (binaries are gitignored):
+
+```powershell
+pwsh scripts/fetch-ytdlp.ps1
+pwsh scripts/prepare-tauri-sidecars.ps1
+```
+
+The second script copies the tools to `Tauri/src-tauri/binaries/` using the
+Tauri target-triple suffix (default `*-x86_64-pc-windows-msvc.exe`). Use
+`-YtDlp` / `-Ffmpeg` or `YTDLP_PATH` / `FFMPEG_PATH` to override the sources.
+Tauri copies `externalBin` entries next to the dev binary, where the engine
+looks first.
+
+Run and check the app:
+
+```powershell
+cd Tauri
+npm install
+npm run tauri dev
+```
+
+```powershell
+cd Tauri
+npm run typecheck
+npm run build
+
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test keychain_roundtrip -- --ignored
+```
+
+The keychain test writes and deletes a temporary entry in the real OS keychain.
+A release build is `npm run tauri build`.
+
+### Sidecar licenses
+
+Check before redistributing:
+
+- **yt-dlp** is released under the **Unlicense** (public domain). The fetch
+  script downloads it from the official `yt-dlp/yt-dlp` releases.
+- **ffmpeg** builds are commonly **GPL** or **LGPL** depending on how they were
+  compiled (for example, the gyan.dev "full" build used locally is GPL). Bundle
+  the matching license text and source/offer as required, or use an LGPL build.
+
+`Tauri/src-tauri/tauri.conf.json` lists `binaries/yt-dlp` and `binaries/ffmpeg`
+under `bundle.externalBin`.
+
+## Legacy Electron build
 
 ```powershell
 cd Electron
 npm install
-$env:BACKEND = "rust"
+$env:BACKEND = "rust"   # optional; omit to use the Python backend
 npm start
 ```
 
@@ -104,4 +166,5 @@ The Electron app logs backend traffic to
 - [spotdl](https://github.com/spotDL/spotify-downloader) — the original engine
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — audio extraction
 - [lofty](https://github.com/Serial-ATA/lofty-rs) — audio tags and cover art
-- [Electron](https://www.electronjs.org) + [React](https://react.dev) — current UI
+- [Tauri](https://tauri.app) + [React](https://react.dev) — current desktop shell and UI
+- [Electron](https://www.electronjs.org) — previous desktop shell
