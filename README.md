@@ -132,10 +132,13 @@ crashing the engine.
 | Electron 1.0.0 portable `.exe` | 139.8 MB |
 | Electron 1.0.0 NSIS setup | 153.1 MB |
 | Electron 1.0.0 unpacked folder | 472.8 MB |
-| Tauri 2.0.0 portable ZIP (exe + yt-dlp + ffmpeg) | 102.0 MB |
-| Tauri 2.0.0 NSIS setup | 77.3 MB |
-| Tauri 2.0.0 MSI | 102.0 MB |
+| Tauri 2.0.0 portable ZIP (exe + yt-dlp + ffmpeg) | 111.7 MB |
+| Tauri 2.0.0 NSIS setup | 85.6 MB |
+| Tauri 2.0.0 MSI | 111.7 MB |
 | Tauri 2.0.0 app binary | 6.0 MB |
+
+Sizes are for the published v2.0.0 release assets (latest full ffmpeg sidecar);
+a local build using ffmpeg 8.0.1 full was about 102 MB / 77.3 MB / 102 MB.
 
 The Electron build relied on a separately installed `ffmpeg` and `yt-dlp`;
 the Tauri release bundles both sidecars (including GPL ffmpeg), so the

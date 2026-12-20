@@ -366,21 +366,25 @@ Bundle `yt-dlp` (and `ffmpeg`) as Tauri **sidecar** binaries so users don't inst
 - GitHub Actions: `cargo fmt --check`, `cargo clippy`, `cargo test`, and a release build.
 - Upload release assets and check the download link works.
 
-> **Implemented:** Tauri 2.0.0 release builds verified locally: NSIS setup
-> 77.3 MB, MSI 102.0 MB, portable ZIP 102.0 MB (app exe 6.0 MB + `yt-dlp.exe`
-> + `ffmpeg.exe` + licenses); Electron 1.0.0 was 153.1 MB setup, 139.8 MB
-> portable and 472.8 MB unpacked. The portable build was extracted and smoke
-> tested: `ping` reports engine 2.0.0 and finds both sidecars next to
-> `SpotifyDL.exe`; Tauri idle was 459.5 MB including WebView2 (recorded in
-> `docs/memory.md`). Added MIT `LICENSE`, `THIRD-PARTY-NOTICES.md` (yt-dlp
-> Unlicense, ffmpeg GPLv3 with full text), bundle resources/license metadata,
-> version bump to 2.0.0, `scripts/package-portable.ps1`, CI workflow for engine
-> + desktop checks, and a tag-triggered release workflow that builds and
-> publishes the Windows assets. Archived the Electron + Python version at tag
-> `v1.0.0-electron`, cleaned generated Electron artifacts, removed the folder
-> from git tracking (now gitignored locally), removed unused mobile/store icon
-> files and the leftover `attention.md`. Updated README with architecture,
-> build steps, size comparison, "Why I rewrote it in Rust", and license notes.
+> **Implemented:** Tauri 2.0.0 release builds verified locally and published from
+> tag `v2.0.0`: GitHub release assets are 111.7 MB portable ZIP (app exe
+> 6.0 MB + `yt-dlp.exe` + `ffmpeg.exe` + licenses), 85.6 MB NSIS setup and
+> 111.7 MB MSI (local build with ffmpeg 8.0.1 was 102.0 / 77.3 / 102.0 MB);
+> Electron 1.0.0 was 153.1 MB setup, 139.8 MB portable and 472.8 MB unpacked.
+> The portable build was extracted and smoke tested: `ping` reports engine
+> 2.0.0 and finds both sidecars next to `SpotifyDL.exe`; Tauri idle was
+> 459.5 MB including WebView2 (recorded in `docs/memory.md`). Added MIT
+> `LICENSE`, `THIRD-PARTY-NOTICES.md` (yt-dlp Unlicense, ffmpeg GPLv3 with
+> full text), bundle resources/license metadata, version bump to 2.0.0,
+> `scripts/package-portable.ps1`, CI workflow for engine + desktop checks, and
+> a tag-triggered release workflow that builds and publishes the Windows
+> assets. Archived the Electron + Python version at tag `v1.0.0-electron`,
+> cleaned generated Electron artifacts, removed the folder from git tracking
+> (now gitignored locally), removed unused mobile/store icon files and the
+> leftover `attention.md`. Updated README with architecture, build steps, size
+> comparison, "Why I rewrote it in Rust", license notes, repo description and
+> topics. Fixed the output-path unit tests to be platform-neutral so the engine
+> checks pass on Linux CI too.
 
 ---
 
