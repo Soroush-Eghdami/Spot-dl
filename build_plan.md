@@ -366,6 +366,22 @@ Bundle `yt-dlp` (and `ffmpeg`) as Tauri **sidecar** binaries so users don't inst
 - GitHub Actions: `cargo fmt --check`, `cargo clippy`, `cargo test`, and a release build.
 - Upload release assets and check the download link works.
 
+> **Implemented:** Tauri 2.0.0 release builds verified locally: NSIS setup
+> 77.3 MB, MSI 102.0 MB, portable ZIP 102.0 MB (app exe 6.0 MB + `yt-dlp.exe`
+> + `ffmpeg.exe` + licenses); Electron 1.0.0 was 153.1 MB setup, 139.8 MB
+> portable and 472.8 MB unpacked. The portable build was extracted and smoke
+> tested: `ping` reports engine 2.0.0 and finds both sidecars next to
+> `SpotifyDL.exe`; Tauri idle was 459.5 MB including WebView2 (recorded in
+> `docs/memory.md`). Added MIT `LICENSE`, `THIRD-PARTY-NOTICES.md` (yt-dlp
+> Unlicense, ffmpeg GPLv3 with full text), bundle resources/license metadata,
+> version bump to 2.0.0, `scripts/package-portable.ps1`, CI workflow for engine
+> + desktop checks, and a tag-triggered release workflow that builds and
+> publishes the Windows assets. Archived the Electron + Python version at tag
+> `v1.0.0-electron`, cleaned generated Electron artifacts, removed the folder
+> from git tracking (now gitignored locally), removed unused mobile/store icon
+> files and the leftover `attention.md`. Updated README with architecture,
+> build steps, size comparison, "Why I rewrote it in Rust", and license notes.
+
 ---
 
 ## Phase 4: Stretch goals (only when you want more)
@@ -453,7 +469,7 @@ panic = "abort"
 - [x] 1.10 Settings mapping
 - [x] 1.11 Hardening
 - [x] 2.x Tauri migration
-- [ ] 3.x Packaging and release
+- [x] 3.x Packaging and release
 
 ---
 

@@ -1,6 +1,8 @@
 {
   "name": "spotify-dl-tauri",
-  "version": "0.1.0",
+  "version": "2.0.0",
+  "description": "A warm, modern desktop app for downloading Spotify tracks, albums and playlists",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +10,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
-    "sidecars": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/prepare-tauri-sidecars.ps1"
+    "sidecars": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/prepare-tauri-sidecars.ps1",
+    "portable": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/package-portable.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

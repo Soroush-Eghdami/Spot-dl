@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "spotdl-backend"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "lofty",
  "reqwest 0.12.28",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "spotifydl-desktop"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "keyring",

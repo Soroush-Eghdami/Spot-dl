@@ -20,10 +20,11 @@ Get-Process SpotifyDL,spotdl-backend |
 
 ## Test machine
 
-- Windows (win32 x64)
+- Windows (win32 x64), Node 22.16.0, npm 10.9.2, Rust 1.99.1
 - Electron build: `SpotifyDL 1.0.0` (Electron 44, packaged `win-unpacked`)
 - Python backend: `spotdl 4.6.0`, `yt-dlp 2026.10.26`, Python 3.13
-- Measured: 2026-12-05
+- Tauri build: `SpotifyDL 2.0.0` (Tauri 2.13, release portable)
+- Measured: 2026-12-05 (Electron), 2026-12-20 (Tauri)
 
 ## Electron baseline
 
@@ -67,9 +68,23 @@ two tracks are downloading.
 | Phase 1 (Rust backend in Electron) | idle | — |
 | Phase 1 | 100+ resolved | — |
 | Phase 1 | 4-thread download | — |
-| Phase 2 (Tauri) | idle | — |
+| Phase 2 (Tauri 2.0.0 release) | idle | **459.5 MB** |
 | Phase 2 | 100+ resolved | — |
 | Phase 2 | 4-thread download | — |
+
+### Tauri idle detail (2026-12-20)
+
+Measured on the release portable build (`SpotifyDL.exe`), waiting for the UI to
+settle, summing the app process and the WebView2 child tree:
+
+| Process | Working set |
+|---------|-------------|
+| SpotifyDL (app) | 24.9 MB |
+| WebView2 (6 processes) | 434.6 MB |
+| **Total** | **459.5 MB** |
+
+Electron idle was 624.8 MB. The remaining resolved-playlist and 4-thread
+download checkpoints still need a manual measurement.
 
 ## Rules that actually move the number
 
