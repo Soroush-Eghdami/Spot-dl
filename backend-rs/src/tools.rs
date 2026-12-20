@@ -4,7 +4,13 @@
 //! sidecar), a dev `vendor/` folder, then `PATH`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+/// Version probes should be fast; a hung sidecar must not stall startup.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `YTDLP_PATH`, the packaged sidecar, `backend-rs/vendor/`, or `PATH`.
 pub fn locate_ytdlp() -> Option<PathBuf> {
@@ -56,14 +62,14 @@ pub fn locate_ffmpeg() -> Option<PathBuf> {
     find_on_path(&name)
 }
 
-pub fn ytdlp_version() -> Option<String> {
+pub async fn ytdlp_version() -> Option<String> {
     let path = locate_ytdlp()?;
-    first_line(&path, &["--version"])
+    first_line(&path, &["--version"]).await
 }
 
-pub fn ffmpeg_version() -> Option<String> {
+pub async fn ffmpeg_version() -> Option<String> {
     let path = locate_ffmpeg()?;
-    first_line(&path, &["-version"])
+    first_line(&path, &["-version"]).await
 }
 
 fn exe_name(stem: &str) -> String {
@@ -91,12 +97,19 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// First line of a tool's version output, if the tool exists.
-fn first_line(program: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+/// First line of a tool's version output, if the tool answers in time.
+async fn first_line(program: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+
+    let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
+
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()

@@ -19,6 +19,15 @@ interface BackendCommand {
 
 const isWindows = process.platform === 'win32'
 
+// Credentials travel in command payloads; never let them land in the log even
+// if a child echoes a command or an error back.
+export function redactSecrets(line: string): string {
+  return line.replace(
+    /("(?:clientSecret|client_secret|clientId|client_id)"\s*:\s*")[^"]*(")/gi,
+    '$1***$2'
+  )
+}
+
 // Phase 1.4: set BACKEND=rust to run the Rust engine instead of Python.
 function rustBackend(): BackendCommand | null {
   if (process.env.BACKEND?.toLowerCase() !== 'rust') return null
@@ -104,7 +113,8 @@ export class BackendBridge {
   }
 
   private log(line: string): void {
-    if (this.logStream && line.trim()) this.logStream.write(line + '\n')
+    const safe = redactSecrets(line)
+    if (this.logStream && safe.trim()) this.logStream.write(safe + '\n')
   }
 
   start(): void {

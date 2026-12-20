@@ -269,6 +269,31 @@ A failed link still produces a collection with `count: 0` and `error`.
    commands produce an `error` event.
 5. **stdout is sacred.** Only protocol lines. Everything else goes to stderr.
 
+## Hardening (Rust)
+
+- Embed page requests time out after 20s and retry transient failures (network
+  errors, timeouts, HTTP 408/5xx, unexpected page) up to 3 attempts with
+  exponential backoff (500ms, 1s). 404 and 429 fail immediately with a clear
+  message.
+- Cover art downloads time out after 10s and retry once on transient failures.
+  They never fail a track.
+- YouTube/SoundCloud search has a 60s timeout per attempt and retries transient
+  failures up to 3 attempts. `yt-dlp` downloads retry once on transient errors
+  (timeouts, 5xx, bot check, stalls) after clearing partial temp files. A
+  download that prints nothing for 60s is killed; each attempt is capped at
+  20 minutes.
+- YouTube's bot-check paragraph is shortened to one line; errors are decoded
+  lossily so non-UTF-8 output cannot hide the reason.
+- Missing `yt-dlp` or `ffmpeg` never crashes the process. `ready`/`ping` still
+  answer (`ytdlp: null` / `ffmpeg.available: false`), and `download` returns an
+  `error` event naming the missing tool and how to provide it.
+- Tool version probes have a 5s timeout.
+- Credentials in `spotify` are dropped while parsing the command. Electron's
+  `backend.log` redacts `clientId`/`clientSecret` values if a child ever echoes
+  them.
+- The resolved-song cache is cleared at the start of each new `resolve`, so it
+  holds only the current result set.
+
 ## Rust port checklist
 
 - [x] `ping` matches `ready`/`result` shapes
@@ -280,3 +305,6 @@ A failed link still produces a collection with `count: 0` and `error`.
 - [x] `cancel` stops the job, kills running children, and reports `cancelled: true`
 - [x] `shutdown` and EOF exit 0
 - [x] malformed/unknown commands do not kill the process
+- [x] network calls have timeouts and transient failures retry with backoff
+- [x] missing `yt-dlp`/`ffmpeg` produce clear `error` events, not a crash
+- [x] Spotify credentials are ignored and never logged

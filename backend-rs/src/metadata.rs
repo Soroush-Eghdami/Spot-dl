@@ -15,6 +15,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::protocol::{LinkKind, SongMeta};
+use crate::retry;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const NEXT_START: &str = r#"<script id="__NEXT_DATA__" type="application/json">"#;
@@ -39,6 +40,12 @@ pub struct Resolved {
     pub name: String,
     pub cover: Option<String>,
     pub songs: Vec<SongMeta>,
+}
+
+/// Outcome of one embed request: only `Transient` failures get a retry.
+enum FetchError {
+    Transient(String),
+    Permanent(String),
 }
 
 /// The seam between "where metadata comes from" and the engine.
@@ -70,7 +77,25 @@ impl EmbedProvider {
         &self.http
     }
 
+    /// Fetch with a small retry/backoff for network hiccups and 5xx answers.
     async fn fetch(&self, link: &SpotifyLink) -> Result<EmbedEntity, String> {
+        let mut attempt = 1;
+        loop {
+            match self.fetch_once(link).await {
+                Ok(entity) => return Ok(entity),
+                Err(FetchError::Permanent(message)) => return Err(message),
+                Err(FetchError::Transient(message)) => {
+                    if attempt >= retry::ATTEMPTS {
+                        return Err(message);
+                    }
+                    tokio::time::sleep(retry::backoff(attempt)).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    async fn fetch_once(&self, link: &SpotifyLink) -> Result<EmbedEntity, FetchError> {
         let url = format!(
             "https://open.spotify.com/embed/{}/{}",
             link.kind.slug(),
@@ -83,42 +108,53 @@ impl EmbedProvider {
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() {
-                    "Spotify took too long to respond. Please try again.".to_owned()
+                let message = if error.is_timeout() {
+                    "Spotify took too long to respond. Please try again."
                 } else {
                     "Could not reach Spotify. Check your internet connection and try again."
-                        .to_owned()
-                }
+                };
+                FetchError::Transient(message.to_owned())
             })?;
 
         match response.status().as_u16() {
             200 => {}
             404 => {
-                return Err(
+                return Err(FetchError::Permanent(
                     "That Spotify link could not be found. Check the link and try again."
                         .to_owned(),
-                );
+                ));
+            }
+            408 => {
+                return Err(FetchError::Transient(
+                    "Spotify took too long to respond. Please try again.".to_owned(),
+                ));
             }
             429 => {
-                return Err(
+                return Err(FetchError::Permanent(
                     "Spotify rate limit reached. Please wait a minute and try again.".to_owned(),
-                );
+                ));
+            }
+            code if (500..600).contains(&code) => {
+                return Err(FetchError::Transient(format!(
+                    "Spotify returned an error ({code}). Please try again."
+                )));
             }
             code => {
-                return Err(format!(
+                return Err(FetchError::Permanent(format!(
                     "Spotify returned an error ({code}). Please try again."
-                ));
+                )));
             }
         }
 
-        let html = response
-            .text()
-            .await
-            .map_err(|e| format!("Could not read the Spotify page: {e}"))?;
-        let json = extract_next_data(&html)
-            .ok_or_else(|| "Spotify sent an unexpected page. Please try again.".to_owned())?;
-        let page: NextData = serde_json::from_str(json)
-            .map_err(|e| format!("Could not read the Spotify page: {e}"))?;
+        let html = response.text().await.map_err(|error| {
+            FetchError::Transient(format!("Could not read the Spotify page: {error}"))
+        })?;
+        let json = extract_next_data(&html).ok_or_else(|| {
+            FetchError::Transient("Spotify sent an unexpected page. Please try again.".to_owned())
+        })?;
+        let page: NextData = serde_json::from_str(json).map_err(|error| {
+            FetchError::Transient(format!("Could not read the Spotify page: {error}"))
+        })?;
 
         Ok(page.props.page_props.state.data.entity)
     }

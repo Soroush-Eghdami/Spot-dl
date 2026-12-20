@@ -225,13 +225,15 @@ pub enum Event {
     },
 }
 
-pub fn engine_info() -> EngineInfo {
+/// Tool versions are probed with a short timeout so a stuck sidecar cannot
+/// block startup (or `ready`).
+pub async fn engine_info() -> EngineInfo {
     let ffmpeg_path = tools::locate_ffmpeg();
-    let ffmpeg_version = tools::ffmpeg_version();
+    let (ytdlp, ffmpeg_version) = tokio::join!(tools::ytdlp_version(), tools::ffmpeg_version());
     EngineInfo {
         engine: "rust".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        ytdlp: tools::ytdlp_version(),
+        ytdlp,
         ffmpeg: FfmpegInfo {
             available: ffmpeg_version.is_some(),
             path: ffmpeg_path.map(|path| path.display().to_string()),
@@ -308,11 +310,22 @@ mod tests {
         assert!(parse(r#"{"id":"1","cmd":"explode"}"#).is_err());
     }
 
-    #[test]
-    fn ready_flattens_engine_info() {
-        let value = serde_json::to_value(Event::Ready(engine_info())).unwrap();
+    #[tokio::test]
+    async fn ready_flattens_engine_info() {
+        let value = serde_json::to_value(Event::Ready(engine_info().await)).unwrap();
         assert_eq!(value["event"], "ready");
         assert_eq!(value["engine"], "rust");
         assert!(value.get("ffmpeg").is_some());
+    }
+
+    #[test]
+    fn credentials_do_not_survive_parsing() {
+        let command = parse(
+            r#"{"id":"2","cmd":"resolve","urls":[],"spotify":{"clientId":"MY-ID","clientSecret":"MY-SECRET"}}"#,
+        )
+        .unwrap();
+        let debug = format!("{command:?}");
+        assert!(!debug.contains("MY-SECRET"));
+        assert!(!debug.contains("MY-ID"));
     }
 }

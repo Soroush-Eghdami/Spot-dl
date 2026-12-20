@@ -16,9 +16,10 @@ use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use crate::matcher::best_match;
+use crate::matcher::{Candidate, best_match};
 use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
 use crate::protocol::{DownloadOptions, Event, SongMeta, TrackState, error_event};
+use crate::retry;
 use crate::source::{SearchSource, YtDlp};
 use crate::tags;
 use crate::tools;
@@ -36,6 +37,14 @@ const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "flac", "ogg", "opus", "wav"];
 
 /// Keep a runaway cover from eating memory; real Spotify art is well under 1 MB.
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+const COVER_ATTEMPTS: usize = 2;
+const COVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A track that prints nothing for this long is stuck (network stall, hung
+/// child); kill it and let the normal retry decide what to do.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap per track attempt so a slow trickle cannot hang a job forever.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 pub async fn run(
     tx: mpsc::Sender<Event>,
@@ -106,7 +115,10 @@ pub async fn run(
     let Some(ffmpeg) = tools::locate_ffmpeg() else {
         crate::send(
             &tx,
-            error_event(Some(id), "ffmpeg was not found. Install it and try again."),
+            error_event(
+                Some(id),
+                "ffmpeg was not found. Install it, put it next to the app, or set FFMPEG_PATH, then try again.",
+            ),
         )
         .await;
         return;
@@ -271,10 +283,7 @@ async fn download_track(
     searching(tx, id, &song.url).await;
 
     let query = format!("{} {}", song.artist, song.title);
-    let candidates = match ytdlp
-        .search_with_cancel(&query, 5, source, Some(cancel))
-        .await
-    {
+    let candidates = match search_with_retry(ytdlp, &query, source, cancel).await {
         Ok(candidates) => candidates,
         Err(error) => {
             // A cancelled search usually means the child was killed; do not
@@ -303,7 +312,7 @@ async fn download_track(
         return Outcome::Failed;
     };
 
-    match download_one(
+    match download_with_retry(
         tx,
         id,
         song,
@@ -407,6 +416,84 @@ async fn gather_songs(
     Ok(songs)
 }
 
+/// Search with a couple of backoff retries; YouTube's bot check and network
+/// hiccups are often transient while a missing tool or no results is not.
+async fn search_with_retry(
+    ytdlp: &YtDlp,
+    query: &str,
+    source: SearchSource,
+    cancel: &AtomicBool,
+) -> Result<Vec<Candidate>, String> {
+    let mut attempt = 1;
+    loop {
+        match ytdlp
+            .search_with_cancel(query, 5, source, Some(cancel))
+            .await
+        {
+            Ok(candidates) => return Ok(candidates),
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst)
+                    || attempt >= retry::ATTEMPTS
+                    || !retry::is_transient(&error)
+                {
+                    return Err(error);
+                }
+                if !retry::pause(retry::backoff(attempt), Some(cancel)).await {
+                    return Err("Search cancelled.".to_owned());
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// One extra attempt after a transient download failure (timeouts, 5xx, stalls).
+#[allow(clippy::too_many_arguments)]
+async fn download_with_retry(
+    tx: &mpsc::Sender<Event>,
+    id: &str,
+    song: &SongMeta,
+    ytdlp: &YtDlp,
+    ffmpeg: &Path,
+    video_url: &str,
+    temp_dir: &Path,
+    format: &str,
+    options: &DownloadOptions,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, TrackError> {
+    let mut attempt = 1;
+    loop {
+        match download_one(
+            tx, id, song, ytdlp, ffmpeg, video_url, temp_dir, format, options, cancel,
+        )
+        .await
+        {
+            Ok(file) => return Ok(file),
+            Err(TrackError::Cancelled) => return Err(TrackError::Cancelled),
+            Err(TrackError::Failed(message)) => {
+                if attempt >= 2 || cancel.load(Ordering::SeqCst) || !retry::is_transient(&message) {
+                    return Err(TrackError::Failed(message));
+                }
+                track_progress(
+                    tx,
+                    id,
+                    &song.url,
+                    TrackState::Downloading,
+                    0,
+                    "Retrying download",
+                    None,
+                    None,
+                )
+                .await;
+                if !retry::pause(retry::backoff(attempt), Some(cancel)).await {
+                    return Err(TrackError::Cancelled);
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_one(
     tx: &mpsc::Sender<Event>,
@@ -421,6 +508,8 @@ async fn download_one(
     cancel: &AtomicBool,
 ) -> Result<PathBuf, TrackError> {
     let video_id = video_id(video_url).unwrap_or_else(|| "track".to_owned());
+    // A previous attempt may have left a partial file; start clean.
+    clean_temp(temp_dir, &video_id);
     let output_template = temp_dir.join(format!("{video_id}.%(ext)s"));
 
     let mut command = Command::new(ytdlp.path());
@@ -463,13 +552,15 @@ async fn download_one(
 
     let stderr_task = tokio::spawn(async move {
         let mut reader = stderr;
-        let mut text = String::new();
-        let _ = reader.read_to_string(&mut text).await;
-        text
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes).await;
+        String::from_utf8_lossy(&bytes).into_owned()
     });
 
     let mut lines = BufReader::new(stdout).lines();
     let mut last_emit: Option<Instant> = None;
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
     // One timer for the whole download. Recreating a sleep inside `select!`
     // meant a chatty yt-dlp could starve the cancel check.
     let mut cancel_tick = tokio::time::interval(Duration::from_millis(250));
@@ -477,11 +568,27 @@ async fn download_one(
 
     loop {
         tokio::select! {
+            biased;
+            _ = cancel_tick.tick() => {
+                if cancel.load(Ordering::SeqCst) {
+                    stop_child(&mut child).await;
+                    return Err(TrackError::Cancelled);
+                }
+                if last_activity.elapsed() >= DOWNLOAD_STALL_TIMEOUT
+                    || started.elapsed() >= DOWNLOAD_TIMEOUT
+                {
+                    stop_child(&mut child).await;
+                    return Err(TrackError::Failed(
+                        "The download stalled or timed out. Please try again.".to_owned(),
+                    ));
+                }
+            }
             line = lines.next_line() => {
                 let line = line.map_err(|error| {
                     TrackError::Failed(format!("Could not read yt-dlp output: {error}"))
                 })?;
                 let Some(line) = line else { break };
+                last_activity = Instant::now();
 
                 if let Some(progress) = parse_progress(&line) {
                     let due = last_emit
@@ -520,13 +627,6 @@ async fn download_one(
                     .await;
                 }
             }
-            _ = cancel_tick.tick() => {
-                if cancel.load(Ordering::SeqCst) {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(TrackError::Cancelled);
-                }
-            }
         }
     }
 
@@ -543,6 +643,28 @@ async fn download_one(
     find_downloaded(temp_dir, &video_id, format).ok_or_else(|| {
         TrackError::Failed("yt-dlp finished but the audio file was missing.".to_owned())
     })
+}
+
+async fn stop_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Delete leftover temp files for this video from an earlier attempt.
+fn clean_temp(temp_dir: &Path, video_id: &str) {
+    let prefix = format!("{video_id}.");
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn find_downloaded(temp_dir: &Path, video_id: &str, format: &str) -> Option<PathBuf> {
@@ -601,23 +723,53 @@ fn parse_progress(line: &str) -> Option<Progress> {
 }
 
 /// Cover art is a nicety: any failure just means a file without a picture.
+/// Retry transient network/5xx errors once, but never fail the track.
 async fn fetch_cover(http: Option<&reqwest::Client>, url: Option<&str>) -> Option<Vec<u8>> {
     let http = http?;
     let url = url?;
 
-    let response = http.get(url).send().await.ok()?.error_for_status().ok()?;
-    if response
-        .content_length()
-        .is_some_and(|length| length as usize > MAX_COVER_BYTES)
-    {
-        return None;
+    let mut attempt = 1;
+    loop {
+        match fetch_cover_once(http, url).await {
+            Ok(bytes) => return Some(bytes),
+            Err(false) => return None,
+            Err(true) => {
+                if attempt >= COVER_ATTEMPTS {
+                    return None;
+                }
+                tokio::time::sleep(retry::backoff(attempt)).await;
+                attempt += 1;
+            }
+        }
     }
+}
 
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
-        return None;
+/// `Err(true)` means transient (retry), `Err(false)` means give up.
+async fn fetch_cover_once(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, bool> {
+    let request = async {
+        let response = http.get(url).send().await.map_err(|_| true)?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            return Err(status.is_server_error() || code == 408 || code == 429);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length as usize > MAX_COVER_BYTES)
+        {
+            return Err(false);
+        }
+        let bytes = response.bytes().await.map_err(|_| true)?;
+        if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+            return Err(false);
+        }
+        Ok(bytes.to_vec())
+    };
+
+    match tokio::time::timeout(COVER_TIMEOUT, request).await {
+        Ok(result) => result,
+        Err(_) => Err(true),
     }
-    Some(bytes.to_vec())
 }
 
 fn friendly_error(stderr: &str) -> String {
@@ -632,6 +784,8 @@ fn friendly_error(stderr: &str) -> String {
 
     if last.is_empty() {
         "Track could not be downloaded.".to_owned()
+    } else if retry::is_bot_check(last) {
+        "YouTube asked to confirm you're not a bot. Wait a moment and try again.".to_owned()
     } else {
         last.to_owned()
     }
@@ -956,6 +1110,38 @@ mod tests {
         assert_eq!(sanitize_segment("A:B*C?"), "A B C");
         assert_eq!(sanitize_segment("  ..  "), "");
         assert_eq!(sanitize_segment("CON"), "_CON");
+    }
+
+    #[test]
+    fn shortens_the_bot_check_error() {
+        let stderr = "ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot. See https://example.com";
+        assert_eq!(
+            friendly_error(stderr),
+            "YouTube asked to confirm you're not a bot. Wait a moment and try again."
+        );
+        assert_eq!(friendly_error(""), "Track could not be downloaded.");
+        assert_eq!(
+            friendly_error("ERROR: Video unavailable\n"),
+            "Video unavailable"
+        );
+    }
+
+    #[test]
+    fn cleans_only_this_videos_temp_files() {
+        let dir = std::env::temp_dir().join(format!("spotdl-clean-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abc.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("abc.part"), b"x").unwrap();
+        std::fs::write(dir.join("abc.mp3.part"), b"x").unwrap();
+        std::fs::write(dir.join("other.mp3"), b"x").unwrap();
+
+        clean_temp(&dir, "abc");
+
+        assert!(!dir.join("abc.mp3").exists());
+        assert!(!dir.join("abc.part").exists());
+        assert!(!dir.join("abc.mp3.part").exists());
+        assert!(dir.join("other.mp3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

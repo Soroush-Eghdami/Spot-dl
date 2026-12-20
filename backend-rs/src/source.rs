@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::matcher::Candidate;
+use crate::retry;
 use crate::tools;
 
 /// How long a five-result search may take before we give up.
@@ -142,6 +143,9 @@ fn friendly_error(stderr: &str) -> String {
         .map(|line| line.trim_start_matches("ERROR: ").trim());
 
     match last {
+        Some(reason) if !reason.is_empty() && retry::is_bot_check(reason) => {
+            "YouTube asked to confirm you're not a bot. Wait a moment and try again.".to_owned()
+        }
         Some(reason) if !reason.is_empty() => {
             format!("YouTube search failed: {reason}")
         }
@@ -185,6 +189,14 @@ mod tests {
     fn keeps_a_useful_error_line() {
         let message = friendly_error("[youtube] blah\nERROR: Video unavailable\n");
         assert_eq!(message, "YouTube search failed: Video unavailable");
+
+        let bot = friendly_error(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. https://example.com",
+        );
+        assert_eq!(
+            bot,
+            "YouTube asked to confirm you're not a bot. Wait a moment and try again."
+        );
     }
 
     /// Hits the network. Run with `cargo test live_search -- --ignored --nocapture`.

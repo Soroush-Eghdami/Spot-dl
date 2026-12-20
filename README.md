@@ -25,12 +25,14 @@ through official channels where you can.
 
 ## Current status
 
-- **Phase 1 (Rust backend):** resolve, match, download, tags/cover art,
-  concurrency, skip, cancel and settings mapping are implemented. Hardening
-  (1.11) is next.
+- **Phase 1 (Rust backend):** implemented — resolve, match, download, tags and
+  cover art, concurrency, skip, cancel, settings mapping and hardening
+  (timeouts, retries, clear missing-tool errors, credential-safe logging).
+  Live RAM checkpoints and the switch to daily use are the remaining Phase 1
+  wrap-up.
 - **Electron shell:** runs the Python backend by default; set `BACKEND=rust` to
   use `backend-rs/target/debug/spotdl-backend.exe`.
-- **Phase 2 (Tauri):** not started yet.
+- **Phase 2 (Tauri):** next.
 
 ## Rust engine settings
 
@@ -53,6 +55,11 @@ The UI sends the same `options` object to both backends (see
 Known metadata limits come from the embed page: standalone track links have no
 album name, album links have no release year, and playlist tracks use the
 playlist cover with no album.
+
+Transient network failures (timeouts, dropped connections, HTTP 5xx, YouTube's
+bot check) are retried with short backoff; downloads with no output for 60
+seconds are stopped. Missing `yt-dlp` or `ffmpeg` shows a clear error instead of
+crashing the engine.
 
 ## Requirements
 

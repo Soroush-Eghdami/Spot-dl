@@ -280,6 +280,24 @@ Before changing anything, record how much RAM the current app uses, so every lat
 - Never log secrets (client ID/secret).
 - `cargo clippy` clean, `cargo test` passes.
 
+> **Implemented:** new `retry` module with 500ms/1s/2s backoff and transient
+> classification. Embed fetches retry 3 times on network/5xx failures (404/429
+> fail immediately); covers retry once with a 10s timeout; search retries up to
+> 3 times; downloads retry once after clearing partial temp files and are killed
+> after 60s with no output (20 min cap per attempt). Tool version probes have a
+> 5s timeout, so a missing or hung sidecar still produces `ready` and a clear
+> `error` event on download. Fixed a real bug found during verification: `yt-dlp`
+> stderr was read with `read_to_string`, so a non-UTF-8 byte emptied the error
+> and hid the reason; it now decodes lossily and shortens YouTube's bot-check
+> wall of text to one line. Electron redacts `clientId`/`clientSecret` in
+> `backend.log`, and the song cache clears on each new resolve so it stays
+> bounded. Verified live: missing `ffmpeg`/`yt-dlp` return clear errors and exit
+> 0; bot-check errors are classified as transient and shortened to one line,
+> and non-UTF-8 output no longer hides the reason; tagged mp3 with 640×640 cover
+> still works; cancel left no `yt-dlp`/`ffmpeg` processes. `cargo test` 34
+> passed (2 live tests ignored), `cargo clippy --all-targets -D warnings` clean,
+> Electron typecheck/build pass.
+
 **Phase 1 done when:** you can use the app daily with the Rust backend and you stop opening the Python one. 🎉
 
 ---
@@ -410,7 +428,7 @@ panic = "abort"
 - [x] 1.8 Tags and art
 - [x] 1.9 Concurrency, skip, cancel
 - [x] 1.10 Settings mapping
-- [ ] 1.11 Hardening
+- [x] 1.11 Hardening
 - [ ] 2.x Tauri migration
 - [ ] 3.x Packaging and release
 

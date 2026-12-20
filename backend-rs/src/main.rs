@@ -7,6 +7,7 @@ mod download;
 mod matcher;
 mod metadata;
 mod protocol;
+mod retry;
 mod source;
 mod tags;
 mod tools;
@@ -88,6 +89,12 @@ async fn resolve_job(tx: mpsc::Sender<Event>, id: String, raw_urls: Vec<String>,
         },
     )
     .await;
+
+    // The UI replaces its track list on each resolve, so the cache only has to
+    // hold the current result set. Clearing here keeps it bounded on long runs.
+    if let Ok(mut cache) = cache.lock() {
+        cache.clear();
+    }
 
     let provider = match EmbedProvider::new() {
         Ok(provider) => provider,
@@ -259,7 +266,7 @@ async fn main() {
 
     send(&tx, Event::Booting).await;
 
-    let info = Arc::new(engine_info());
+    let info = Arc::new(engine_info().await);
     send(&tx, Event::Ready((*info).clone())).await;
 
     let mut jobs: JoinSet<()> = JoinSet::new();
