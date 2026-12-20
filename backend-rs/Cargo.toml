@@ -3,6 +3,14 @@ name = "spotdl-backend"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "spotdl_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spotdl-backend"
+path = "src/main.rs"
+
 [dependencies]
 lofty = "0.25"
 reqwest = "0.12"

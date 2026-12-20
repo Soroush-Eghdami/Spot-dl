@@ -33,7 +33,7 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DownloadOptions {
     pub output_dir: String,
@@ -122,7 +122,7 @@ pub struct SongMeta {
     pub kind: LinkKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Collection {
     pub url: String,
@@ -149,6 +149,27 @@ pub struct EngineInfo {
     pub ffmpeg: FfmpegInfo,
 }
 
+/// Returned by the library `resolve` call. The stdout wrapper sends the same
+/// information as a `resolved` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveResult {
+    pub songs: Vec<SongMeta>,
+    pub collections: Vec<Collection>,
+}
+
+/// Returned by the library `download` call. The stdout wrapper sends the same
+/// numbers as a `complete` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadResult {
+    pub total: usize,
+    pub ok: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub cancelled: bool,
+}
+
 /// Per-track state in a download job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -165,8 +186,8 @@ pub enum TrackState {
     Cancelled,
 }
 
-/// One line to Electron. `event` decides the shape.
-#[derive(Debug, Serialize)]
+/// One event for the UI. `event` decides the shape.
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
     Booting,

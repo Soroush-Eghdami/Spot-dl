@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::matcher::{Candidate, best_match};
 use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
-use crate::protocol::{DownloadOptions, Event, SongMeta, TrackState, error_event};
+use crate::protocol::{DownloadOptions, DownloadResult, Event, SongMeta, TrackState};
 use crate::retry;
 use crate::source::{SearchSource, YtDlp};
 use crate::tags;
@@ -53,7 +53,7 @@ pub async fn run(
     options: DownloadOptions,
     cache: SongCache,
     cancel: Arc<AtomicBool>,
-) {
+) -> Result<DownloadResult, String> {
     cancel.store(false, Ordering::SeqCst);
 
     let mut requested = Vec::new();
@@ -66,20 +66,17 @@ pub async fn run(
     }
 
     if requested.is_empty() {
-        crate::send(
+        return crate::fail(
             &tx,
-            error_event(Some(id), "No tracks to download. Resolve your links again."),
+            Some(id),
+            "No tracks to download. Resolve your links again.",
         )
         .await;
-        return;
     }
 
     let source = match SearchSource::parse(&options.audio_provider) {
         Ok(source) => source,
-        Err(message) => {
-            crate::send(&tx, error_event(Some(id), message)).await;
-            return;
-        }
+        Err(message) => return crate::fail(&tx, Some(id), message).await,
     };
 
     let provider = EmbedProvider::new().ok();
@@ -87,49 +84,40 @@ pub async fn run(
     let http = provider.as_ref().map(|provider| provider.client().clone());
     let songs = match gather_songs(&requested, &cache, provider.as_ref()).await {
         Ok(songs) => songs,
-        Err(message) => {
-            crate::send(&tx, error_event(Some(id), message)).await;
-            return;
-        }
+        Err(message) => return crate::fail(&tx, Some(id), message).await,
     };
 
     if songs.is_empty() {
-        crate::send(
+        return crate::fail(
             &tx,
-            error_event(Some(id), "No tracks to download. Resolve your links again."),
+            Some(id),
+            "No tracks to download. Resolve your links again.",
         )
         .await;
-        return;
     }
 
     let output_dir = output_dir(&options);
     if let Err(error) = std::fs::create_dir_all(&output_dir) {
-        crate::send(
+        return crate::fail(
             &tx,
-            error_event(Some(id), format!("Cannot create output folder: {error}")),
+            Some(id),
+            format!("Cannot create output folder: {error}"),
         )
         .await;
-        return;
     }
 
     let Some(ffmpeg) = tools::locate_ffmpeg() else {
-        crate::send(
+        return crate::fail(
             &tx,
-            error_event(
-                Some(id),
-                "ffmpeg was not found. Install it, put it next to the app, or set FFMPEG_PATH, then try again.",
-            ),
+            Some(id),
+            "ffmpeg was not found. Install it, put it next to the app, or set FFMPEG_PATH, then try again.",
         )
         .await;
-        return;
     };
 
     let ytdlp = match YtDlp::locate() {
         Ok(ytdlp) => ytdlp,
-        Err(message) => {
-            crate::send(&tx, error_event(Some(id), message)).await;
-            return;
-        }
+        Err(message) => return crate::fail(&tx, Some(id), message).await,
     };
 
     let format = audio_format(&options);
@@ -137,12 +125,12 @@ pub async fn run(
         .join("spotify-dl")
         .join(sanitize_segment(&id));
     if let Err(error) = std::fs::create_dir_all(&job_temp) {
-        crate::send(
+        return crate::fail(
             &tx,
-            error_event(Some(id), format!("Cannot create a temp folder: {error}")),
+            Some(id),
+            format!("Cannot create a temp folder: {error}"),
         )
         .await;
-        return;
     }
 
     crate::send(
@@ -226,18 +214,27 @@ pub async fn run(
 
     let _ = std::fs::remove_dir_all(&job_temp);
 
+    let result = DownloadResult {
+        total: songs.len(),
+        ok,
+        failed,
+        skipped,
+        cancelled,
+    };
     crate::send(
         &tx,
         Event::Complete {
             id,
-            total: songs.len(),
-            ok,
-            failed,
-            skipped,
-            cancelled,
+            total: result.total,
+            ok: result.ok,
+            failed: result.failed,
+            skipped: result.skipped,
+            cancelled: result.cancelled,
         },
     )
     .await;
+
+    Ok(result)
 }
 
 /// One track, from search to the final file. Runs inside a worker task.
