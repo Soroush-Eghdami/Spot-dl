@@ -1,29 +1,25 @@
-# Dependencies
-node_modules/
-out/
-release/
+# Rust engine build output and dev sidecars
+backend-rs/target/
+backend-rs/vendor/
 
-# Python
-venv/
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-backend/build/
-backend/dist/
+# Archived Electron app kept locally; source is preserved in tag v1.0.0-electron
+/Electron/
 
-# Logs & local data
-*.log
-logs/
-.env
-.env.local
+# Tauri build output and generated sidecars
+Tauri/node_modules/
+Tauri/dist/
+Tauri/src-tauri/target/
+Tauri/src-tauri/gen/
+Tauri/src-tauri/binaries/
 
-# Editors / OS
+# Local tooling output
+graphify-out/
+
+# Editors / OS / local env
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-
-# Packaged artifacts
-*.exe
-!build/icon.ico
+*.log
+.env
+.env.local

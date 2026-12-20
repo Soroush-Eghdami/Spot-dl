@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9].[0-9].[0-9]"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Tauri/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch yt-dlp and ffmpeg sidecars
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          ./scripts/fetch-ytdlp.ps1
+          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-full.7z"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z" -OutFile $archive
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) {
+            $sevenZip = @(
+              "C:\Program Files\7-Zip\7z.exe",
+              "C:\Program Files (x86)\7-Zip\7z.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $sevenZip) { throw "7-Zip is required to extract ffmpeg-release-full.7z" }
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          New-Item -ItemType Directory -Force -Path $ffmpegDir | Out-Null
+          & $sevenZip x $archive "-o$ffmpegDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract ffmpeg" }
+          $ffmpeg = Get-ChildItem $ffmpegDir -Filter ffmpeg.exe -Recurse | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe was not found in the archive" }
+          ./scripts/prepare-tauri-sidecars.ps1 -Ffmpeg $ffmpeg.FullName
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx tauri build
+
+      - name: Package portable ZIP
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: ./scripts/package-portable.ps1
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpotifyDL-Windows
+          path: |
+            Tauri/src-tauri/target/release/bundle/nsis/*.exe
+            Tauri/src-tauri/target/release/bundle/msi/*.msi
+            Tauri/src-tauri/target/release/bundle/portable/*.zip
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = @()
+          $files += Get-ChildItem "Tauri/src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object FullName
+          $files += Get-ChildItem "Tauri/src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object FullName
+          $files += Get-ChildItem "Tauri/src-tauri/target/release/bundle/portable/*.zip" | ForEach-Object FullName
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "SpotifyDL $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

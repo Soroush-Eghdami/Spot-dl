@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-backend]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  desktop:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Tauri/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+      # Compile checks do not run sidecars; empty placeholders satisfy
+      # tauri-build. Release builds fetch the real binaries.
+      - name: Create placeholder sidecars
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Set-Content -Path src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe -Value "" -NoNewline
+          Set-Content -Path src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe -Value "" -NoNewline
+
+      - name: Rust format, clippy and tests
+        shell: pwsh
+        run: |
+          Set-Location src-tauri
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test

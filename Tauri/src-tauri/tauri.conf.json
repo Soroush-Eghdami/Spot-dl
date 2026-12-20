@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SpotifyDL",
+  "mainBinaryName": "SpotifyDL",
+  "version": "2.0.0",
+  "identifier": "com.soroush.spotifydl",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "SpotifyDL",
+        "width": 1180,
+        "height": 860,
+        "minWidth": 940,
+        "minHeight": 660,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/yt-dlp",
+      "binaries/ffmpeg"
+    ],
+    "resources": {
+      "../../LICENSE": "LICENSE.txt",
+      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../licenses/FFmpeg-GPL-3.0.txt": "licenses/FFmpeg-GPL-3.0.txt"
+    },
+    "copyright": "Copyright (c) 2026 Soroush Eghdami",
+    "license": "MIT",
+    "licenseFile": "../../LICENSE",
+    "category": "Music",
+    "shortDescription": "Download Spotify tracks, albums and playlists as local audio files.",
+    "longDescription": "SpotifyDL turns Spotify track, album, playlist and artist links into tagged local audio files with cover art. Powered by a Rust engine, yt-dlp and ffmpeg."
+  }
+}
