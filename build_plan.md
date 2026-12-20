@@ -264,6 +264,15 @@ Before changing anything, record how much RAM the current app uses, so every lat
 
 **Task:** map `format`, `bitrate`, `audioProvider`, `generateLrc`, etc. For lyrics (`.lrc`), it's fine to postpone to the stretch phase. Note it in the README as "not yet".
 
+> **Implemented:** `format` maps to `yt-dlp --audio-format`; `bitrate` now applies to
+> every lossy format (verified m4a at 192k → 196 kbps) and is skipped for
+> `flac`/`wav`. `audioProvider` maps `youtube-music`/`youtube` to `ytsearch` and
+> `soundcloud` to `scsearch` (verified a SoundCloud download); `bandcamp`/`piped`
+> are consciously dropped and return a clear error. `threads`, `overwrite`,
+> `skipAlbumArt`, `outputDir` and the filename template already work from 1.7–1.9.
+> `generateLrc` is accepted and consciously postponed (documented in the root
+> README). Spotify credentials stay ignored as decided in 1.5.
+
 ### 1.11 Hardening
 - Timeouts on every network call.
 - Retry with backoff on transient failures.
@@ -400,7 +409,7 @@ panic = "abort"
 - [x] 1.7 Download v1
 - [x] 1.8 Tags and art
 - [x] 1.9 Concurrency, skip, cancel
-- [ ] 1.10 Settings mapping
+- [x] 1.10 Settings mapping
 - [ ] 1.11 Hardening
 - [ ] 2.x Tauri migration
 - [ ] 3.x Packaging and release

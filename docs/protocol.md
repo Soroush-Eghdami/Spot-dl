@@ -59,11 +59,13 @@ public metadata instead. Never log these values.
 ```
 
 - `format`: `mp3 | m4a | flac | ogg | opus | wav`
-- `bitrate`: `128k | 192k | 256k | 320k` (ignored for lossless formats)
-- `audioProvider`: `youtube-music | youtube | soundcloud | bandcamp | piped`
+- `bitrate`: `128k | 192k | 256k | 320k` for lossy formats; ignored for `flac | wav`
+- `audioProvider`: `youtube-music | youtube` both use YouTube search for now (YouTube Music specific search is a later improvement), `soundcloud` uses SoundCloud search. `bandcamp | piped` are not supported by the Rust engine yet and produce an `error` event.
 - `overwrite`: `skip | force`
-- `threads`: 1–16
-- `output`: filename template joined with `outputDir`
+- `threads`: 1–16, number of tracks downloaded at once
+- `output`: filename template joined with `outputDir`. Tokens: `{artists}`, `{artist}`, `{title}`, `{album}`, `{year}`, `{track-number}`, `{output-ext}`, `{ext}`. Values are sanitized and path traversal is blocked.
+- `generateLrc`: accepted and ignored by the Rust engine for now (lyrics are postponed to the stretch phase)
+- Spotify credentials (`clientId`, `clientSecret`, `useOfficialApi`) are ignored by the Rust engine.
 
 ## Events (backend → JS)
 

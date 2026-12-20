@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use crate::matcher::best_match;
 use crate::metadata::{EmbedProvider, MetadataProvider, parse_link};
 use crate::protocol::{DownloadOptions, Event, SongMeta, TrackState, error_event};
-use crate::source::YtDlp;
+use crate::source::{SearchSource, YtDlp};
 use crate::tags;
 use crate::tools;
 
@@ -64,6 +64,14 @@ pub async fn run(
         .await;
         return;
     }
+
+    let source = match SearchSource::parse(&options.audio_provider) {
+        Ok(source) => source,
+        Err(message) => {
+            crate::send(&tx, error_event(Some(id), message)).await;
+            return;
+        }
+    };
 
     let provider = EmbedProvider::new().ok();
     // Reuse the metadata client for covers; cloning a reqwest client is cheap.
@@ -180,6 +188,7 @@ pub async fn run(
                 &temp_dir,
                 &format,
                 &options,
+                source,
                 http.as_ref(),
                 index + 1,
                 total,
@@ -231,6 +240,7 @@ async fn download_track(
     temp_dir: &Path,
     format: &str,
     options: &DownloadOptions,
+    source: SearchSource,
     http: Option<&reqwest::Client>,
     index: usize,
     total: usize,
@@ -261,7 +271,10 @@ async fn download_track(
     searching(tx, id, &song.url).await;
 
     let query = format!("{} {}", song.artist, song.title);
-    let candidates = match ytdlp.search_with_cancel(&query, 5, Some(cancel)).await {
+    let candidates = match ytdlp
+        .search_with_cancel(&query, 5, source, Some(cancel))
+        .await
+    {
         Ok(candidates) => candidates,
         Err(error) => {
             // A cancelled search usually means the child was killed; do not
@@ -724,7 +737,9 @@ fn audio_format(options: &DownloadOptions) -> &str {
 }
 
 fn audio_quality(options: &DownloadOptions) -> Option<String> {
-    if audio_format(options) != "mp3" {
+    // Lossless formats keep their native quality; the bitrate buttons are
+    // disabled for them in the UI too.
+    if matches!(audio_format(options), "flac" | "wav") {
         return None;
     }
 
@@ -949,7 +964,11 @@ mod tests {
         assert_eq!(audio_quality(&options), Some("320K".to_owned()));
         options.bitrate = "128k".to_owned();
         assert_eq!(audio_quality(&options), Some("128K".to_owned()));
-        options.format = "flac".to_owned();
-        assert_eq!(audio_quality(&options), None);
+        options.format = "m4a".to_owned();
+        assert_eq!(audio_quality(&options), Some("128K".to_owned()));
+        for lossless in ["flac", "wav"] {
+            options.format = lossless.to_owned();
+            assert_eq!(audio_quality(&options), None);
+        }
     }
 }

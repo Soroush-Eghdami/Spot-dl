@@ -15,6 +15,35 @@ use crate::tools;
 /// How long a five-result search may take before we give up.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Where the audio search runs. The settings offer five providers; only the
+/// ones `yt-dlp` can search without extra credentials are mapped here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSource {
+    YouTube,
+    SoundCloud,
+}
+
+impl SearchSource {
+    pub fn parse(provider: &str) -> Result<Self, String> {
+        let normalized = provider.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "youtube" | "youtube-music" | "youtube music" => Ok(Self::YouTube),
+            "soundcloud" => Ok(Self::SoundCloud),
+            "bandcamp" | "piped" => Err(format!(
+                "Audio source \"{provider}\" is not supported by the Rust engine yet. Pick YouTube Music, YouTube, or SoundCloud."
+            )),
+            _ => Err(format!("Unknown audio source \"{provider}\".")),
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::YouTube => "ytsearch",
+            Self::SoundCloud => "scsearch",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct YtDlp {
     path: PathBuf,
@@ -43,9 +72,10 @@ impl YtDlp {
         &self,
         query: &str,
         limit: usize,
+        source: SearchSource,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Candidate>, String> {
-        let target = format!("ytsearch{limit}:{query}");
+        let target = format!("{}{limit}:{query}", source.prefix());
 
         let mut command = Command::new(&self.path);
         command
@@ -124,6 +154,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maps_the_settings_providers() {
+        for name in ["", "youtube", "youtube-music", "YouTube Music"] {
+            assert_eq!(SearchSource::parse(name), Ok(SearchSource::YouTube));
+        }
+        assert_eq!(
+            SearchSource::parse("soundcloud"),
+            Ok(SearchSource::SoundCloud)
+        );
+        assert!(SearchSource::parse("bandcamp").is_err());
+        assert!(SearchSource::parse("piped").is_err());
+        assert!(SearchSource::parse("something-else").is_err());
+    }
+
+    #[test]
     fn parses_json_lines_only() {
         let stdout = concat!(
             r#"{"id":"a","title":"One","duration":100}"#,
@@ -171,7 +215,12 @@ mod tests {
         };
 
         let candidates = source
-            .search_with_cancel("Duran Duran Hungry Like the Wolf", 5, None)
+            .search_with_cancel(
+                "Duran Duran Hungry Like the Wolf",
+                5,
+                SearchSource::YouTube,
+                None,
+            )
             .await
             .expect("search works");
         for candidate in &candidates {
@@ -215,7 +264,7 @@ mod tests {
         for song in &sample {
             let query = format!("{} {}", song.artist, song.title);
             let candidates = source
-                .search_with_cancel(&query, 5, None)
+                .search_with_cancel(&query, 5, SearchSource::YouTube, None)
                 .await
                 .unwrap_or_default();
             match best_match(song, &candidates) {
