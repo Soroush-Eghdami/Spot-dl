@@ -1,3 +1,0 @@
-# Runtime dependencies for the SpotifyDL backend.
-# `spotdl` also pulls in yt-dlp, spotipy and the audio providers.
-spotdl==4.6.0

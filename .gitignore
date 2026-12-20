@@ -1,20 +1,25 @@
-# Rust
+# Rust engine build output and dev sidecars
 backend-rs/target/
-
-# Sidecar binaries fetched for dev (see scripts/fetch-ytdlp.ps1)
 backend-rs/vendor/
 
-# Knowledge graph output
-graphify-out/
-Electron/graphify-out/
+# Archived Electron app kept locally; source is preserved in tag v1.0.0-electron
+/Electron/
 
 # Tauri build output and generated sidecars
 Tauri/node_modules/
 Tauri/dist/
 Tauri/src-tauri/target/
-Tauri/src-tauri/gen/schemas/
+Tauri/src-tauri/gen/
 Tauri/src-tauri/binaries/
 
-# Editors / OS
+# Local tooling output
+graphify-out/
+
+# Editors / OS / local env
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
+*.log
+.env
+.env.local

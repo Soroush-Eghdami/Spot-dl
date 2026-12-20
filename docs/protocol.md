@@ -7,8 +7,8 @@ directly instead (see [Tauri in-process bridge](#tauri-in-process-bridge)).
 One JSON object per line, UTF-8, no pretty printing. Library output must never
 reach stdout — stdout is protocol only.
 
-Reference implementations: `Electron/backend/spotdl_backend.py` (Python) and
-`backend-rs/` (Rust library plus wrapper).
+Reference implementations: `backend-rs/` (Rust library plus wrapper) and the
+archived Python backend at tag `v1.0.0-electron`.
 
 The Rust engine reads public Spotify metadata from the **embed player page**.
 It needs no credentials and no login. Playlist embeds cap at 100 tracks (verified
